@@ -193,7 +193,7 @@ func (m *mesh) introduce(name string) {
 	}
 	m.mu.Unlock()
 	for member, address := range members {
-		if !peer.notify(notice{State: "joined", Route: member, Address: address}) {
+		if !peer.notifyHeld(notice{State: "joined", Route: member, Address: address}) {
 			return // the link closed: the next time it comes up, introduce again
 		}
 	}
@@ -202,11 +202,11 @@ func (m *mesh) introduce(name string) {
 	m.mu.Unlock()
 }
 
-// announce tells a member where this node is reached, each time a link to it comes up: the member may have restarted
-// and forgotten. Members pass it on only when it changes what they know.
+// announce tells a member where this node is reached, each time the link to it comes back up: the member may have
+// restarted and forgotten. Members pass it on only when it changes what they know.
 func (m *mesh) announce(peer string) {
 	if p := m.events.peer(peer); p != nil {
-		go p.notify(notice{State: "joined", Route: m.cfg.ID, Address: m.advertise()})
+		go p.notifyHeld(notice{State: "joined", Route: m.cfg.ID, Address: m.advertise()})
 	}
 }
 
@@ -311,26 +311,28 @@ func (m *mesh) publish() {
 
 // linked is this node finding its route to a peer up, or gone. A change goes to every other peer as a notice.
 func (m *mesh) linked(peer string, up bool) {
-	if up {
-		m.announce(peer)
-		go m.reverse(peer)
-		m.mu.Lock()
-		_, joined := m.advertised[peer]
-		m.mu.Unlock()
-		if joined {
-			go m.introduce(peer) // a node that joined through us may have missed its introductions
-		}
-	}
 	m.track(peer)
 	m.mu.Lock()
 	s := m.links[peer]
 	changed := s.up != up || !s.seen
 	s.up, s.seen = up, true
+	_, joined := m.advertised[peer]
+	m.mu.Unlock()
+	if up && changed {
+		// The member is back, or here for the first time: it may have restarted and forgotten where we are.
+		m.announce(peer)
+		go m.reverse(peer)
+		if joined {
+			go m.introduce(peer) // a node that joined through us may have missed its introductions
+		}
+	}
+	m.mu.Lock()
 	if changed {
 		s.changed = time.Now()
 	}
 	if !up {
 		delete(m.observed, peer)
+		delete(m.introduced, peer) // when it returns it may have forgotten everything
 	}
 	m.mu.Unlock()
 	if !up {

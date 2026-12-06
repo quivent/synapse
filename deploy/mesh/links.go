@@ -404,6 +404,27 @@ func (peer *eventPeer) notify(n notice) bool {
 	return false
 }
 
+// notifyHeld sends a notice only on a connection already held, never dialing for it: a join announcement must not
+// open a route of its own (a receiver keeps one connection per peer, and a new one replaces the one in use).
+func (peer *eventPeer) notifyHeld(n notice) bool {
+	event := eventRequest{Kind: "route.notice", ID: newEventID(), Notice: &n}
+	for _, route := range peer.order() {
+		peer.mu.Lock()
+		held := peer.links[route] != nil
+		peer.mu.Unlock()
+		if !held {
+			continue
+		}
+		raw, roundTrip, _, _ := peer.exchange(route, event)
+		var result eventResult
+		if raw != nil && json.Unmarshal(raw, &result) == nil && result.Kind == "notice.result" && result.ID == event.ID {
+			peer.ran(roundTrip, result.ResidenceUS)
+			return true
+		}
+	}
+	return false
+}
+
 func (peer *eventPeer) restore(evidence string) submitResult {
 	if strings.TrimSpace(evidence) == "" {
 		return submitResult{Error: "evidence_required"}

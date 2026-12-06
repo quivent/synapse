@@ -62,10 +62,10 @@ func TestAConnectOutNodeJoinsThroughOneMemberAndIsReachedOnItsOwnConnections(t *
 	})
 
 	eventually(t, "bravo learns mac from the join event", func() bool { return nodes["bravo"].m.events.peer("mac") != nil })
-	learned, _ := os.ReadFile(filepath.Join(dir, "bravo", "learned.json"))
-	if !strings.Contains(string(learned), `"mac": ""`) {
-		t.Fatalf("bravo keeps what it learned: %s", learned)
-	}
+	eventually(t, "bravo keeps what it learned", func() bool {
+		learned, _ := os.ReadFile(filepath.Join(dir, "bravo", "learned.json"))
+		return strings.Contains(string(learned), `"mac": ""`)
+	})
 	// Bravo never dials mac: mac connects to bravo once it hears bravo is up, and bravo sends on that connection.
 	send := func() *eventResult {
 		frame := json.RawMessage(strings.ReplaceAll(string(crewFrameTo("j1", "help", "bravo", "mac", "b1")), `"server":"bravo"},"recipient"`, `"server":"bravo"},"recipient"`))

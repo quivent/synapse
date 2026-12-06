@@ -167,7 +167,7 @@ type eventService struct {
 	inbound     map[string]net.Conn
 	closed      bool
 	crew        *crew
-	// Exercise hook: when it returns true the receiver closes the connection instead of replying.
+	// Exercise hook: when it returns true the receiver closes the connection instead of replying to an action event.
 	dropReply func() bool
 }
 
@@ -561,7 +561,7 @@ func (service *eventService) serve(conn net.Conn, from string) {
 			result = eventResult{Kind: "artifact.result", ID: request.ID, Source: from, Recipient: service.id,
 				SHA256: request.Digest, Disposition: "not_allowed"}
 		}
-		if service.dropReply != nil && service.dropReply() {
+		if service.dropReply != nil && request.Kind != "route.notice" && service.dropReply() {
 			return
 		}
 		result.ResidenceUS = max(1, time.Since(arrived).Microseconds())
