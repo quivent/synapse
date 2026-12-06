@@ -67,6 +67,8 @@ type eventRequest struct {
 	ID     string  `json:"id"`
 	Digest string  `json:"sha256,omitempty"`
 	Notice *notice `json:"notice,omitempty"`
+	// A Weave frame, carried unchanged (crew.go).
+	Frame json.RawMessage `json:"frame,omitempty"`
 }
 
 // artifact.result.read is accepted from senders of the earlier version, which looked results up after an unknown
@@ -78,6 +80,8 @@ func (event eventRequest) valid() bool {
 	switch event.Kind {
 	case "artifact.verify", "artifact.result.read":
 		return sha256ID.MatchString(event.Digest) && event.Notice == nil
+	case "crew.event", "crew.log":
+		return len(event.Frame) > 0 && event.Digest == "" && event.Notice == nil
 	case "route.notice":
 		n := event.Notice
 		return n != nil && (n.State == "gone" || n.State == "up") && nodeName.MatchString(n.Route) && event.Digest == ""
@@ -98,6 +102,8 @@ type eventResult struct {
 	ResidenceUS int64 `json:"residence_us,omitempty"`
 	// The receiver already held this event: the reply is its stored receipt.
 	Repeat bool `json:"repeat,omitempty"`
+	// The crew daemon's answer to a crew event.
+	Answer json.RawMessage `json:"answer,omitempty"`
 }
 
 type routeFault struct {
@@ -111,6 +117,7 @@ type routeFault struct {
 type submitEvent struct {
 	To       string `json:"to"`
 	Evidence string `json:"evidence,omitempty"`
+	Route    string `json:"route,omitempty"` // crew events: primary or alternate, one attempt
 	eventRequest
 }
 
@@ -154,6 +161,7 @@ type eventService struct {
 	inMu        sync.Mutex
 	inbound     map[string]net.Conn
 	closed      bool
+	crew        *crew
 	// Exercise hook: when it returns true the receiver closes the connection instead of replying.
 	dropReply func() bool
 }
@@ -193,6 +201,10 @@ func newEventService(dir string, cfg config, client *tls.Config) (*eventService,
 			return nil, fmt.Errorf("invalid alternate route for %q", to)
 		}
 		peer.addRoute(address)
+	}
+	var err error
+	if service.crew, err = newCrew(dir, cfg); err != nil {
+		return nil, err
 	}
 	if len(service.receive) > 0 {
 		artifactDir := filepath.Join(dir, "artifacts")
@@ -310,7 +322,7 @@ func (service *eventService) broadcast(state, route string) {
 }
 
 func (service *eventService) start() error {
-	if len(service.sendTo) == 0 {
+	if len(service.sendTo) == 0 && service.crew == nil {
 		return nil
 	}
 	// Place the control socket in a private directory before it becomes reachable.
@@ -382,6 +394,10 @@ func (service *eventService) submit(conn net.Conn) {
 	var request submitEvent
 	if json.Unmarshal(in.Bytes(), &request) != nil {
 		out.Encode(submitResult{Error: "invalid_event"})
+		return
+	}
+	if request.Kind == "crew.event" || request.Kind == "crew.log" {
+		out.Encode(service.submitCrew(request))
 		return
 	}
 	peer := service.peers[request.To]
@@ -459,6 +475,12 @@ func (service *eventService) serve(conn net.Conn, from string) {
 		}
 		var result eventResult
 		switch {
+		case request.Kind == "crew.event" || request.Kind == "crew.log":
+			if service.crew == nil {
+				result = eventResult{Kind: "crew.result", ID: request.ID, Source: from, Recipient: service.id, Disposition: "crew_not_configured"}
+			} else {
+				result = service.crew.handle(from, request)
+			}
 		case request.Kind == "route.notice":
 			result = eventResult{Kind: "notice.result", ID: request.ID, Source: from, Recipient: service.id}
 			if service.noticed != nil {

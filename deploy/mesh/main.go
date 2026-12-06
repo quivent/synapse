@@ -42,6 +42,8 @@ type config struct {
 	// Local services this node offers its peers, and local ports that lead to a peer's service (forward.go).
 	Services map[string]serviceConfig `json:"services,omitempty"`
 	Forwards []forwardConfig          `json:"forwards,omitempty"`
+	// Direct crew events and their log (crew.go).
+	Crew *crewConfig `json:"crew,omitempty"`
 }
 
 type link struct {

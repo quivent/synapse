@@ -27,6 +27,16 @@ Place the artifact under the receiver’s configuration directory at `artifacts/
 
 The receiver verifies the content and stores the correlated action result under `event-receipts/` before replying. A successful verification exits zero.
 
+## Crew events, direct
+
+Crew daemons talk to each other directly (`crew.event-system/1`), and the mesh carries them. A crew daemon hands a Weave frame to its local mesh node through the control socket; the mesh carries it to the node named by the frame's recipient server, which hands it to that node's crew daemon over a Unix socket. The daemon's `accept()` is the receipt and returns on the same link. Each call is one attempt on one route (`"route": "primary"` or `"alternate"`); Weave's outbox owns what happens next. A copy of every frame a daemon sends goes to the declared log holder (`crew.log`), which appends it once per event ID with fsync and acknowledges the commit. Delivery never waits on logging.
+
+```json
+"crew": {"daemon": "/var/lib/crew/mesh-inbox.sock", "registry": "/etc/relay-mesh/crew-registry.json", "log_holder": "<node>"}
+```
+
+The log holder adds `"log_file": "crew-log.jsonl"`. The registry lists the kinds registered in Weave's catalog (`python3 tools/crew/mesh_transport.py registry` in Weave); the mesh refuses any other kind, and any frame over the registry's size. The mesh vouches only for servers: a frame's sender server must be the node that carried it, and its recipient server the node it reached. Crew, session and account remain Weave's to check. A node with no crew daemon answers `no_crew_daemon`: the event certainly did not arrive and stays pending.
+
 ## Forwarding
 
 A daemon can reach a peer's service over the mesh instead of a public edge. The serving node declares what it offers, as loopback addresses only; the using node declares a loopback port that leads to it:
