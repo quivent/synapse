@@ -20,13 +20,13 @@ Nothing waits on a clock to decide that something is gone, late or done.
 | Valence | Request, idle, startup and fetch limits; connects are one SYN with an alternate route; Server-Timing stamps; `gone(origin)`; streamed child processes with no output cap |
 | Relay mesh (`deploy/mesh`) | Probe loop, 300 ms rhythm, collector, `-event-status`, handshake and event deadlines, 1 s status writes |
 | Weave crew events | The `uncertain` state; unknown sends take the alternate route, repeats are faults |
-| `vision/server/live-comms.py` | 6 s staleness rule (now a pidfd), 10 s pulse, 1 s database retry, `journalctl` limits |
-| `vision/server/live-comms.mjs`, `vision/src/topology.js` | 25 s stream kill, 23 s heartbeat-overdue state |
-| `vision/server/studio-workers.mjs`, `fleet.mjs`, `assignments.py` | 1.8 s studio timeout, 50 s and 45 s assignment limits, 18 s heartbeat polling loop |
+| `app/server/live-comms.py` | 6 s staleness rule (now a pidfd), 10 s pulse, 1 s database retry, `journalctl` limits |
+| `app/server/live-comms.mjs`, `app/src/topology.js` | 25 s stream kill, 23 s heartbeat-overdue state |
+| `app/server/studio-workers.mjs`, `fleet.mjs`, `assignments.py` | 1.8 s studio timeout, 50 s and 45 s assignment limits, 18 s heartbeat polling loop |
 
 ## The keystone: presence becomes binding (agreed)
 
-Today a server is "online" if Central heard a heartbeat in the last 30 seconds (`vision/server/fleet.mjs:102-111`). Every heartbeat, keepalive, idle packet and most deadlines below exist to cope with that.
+Today a server is "online" if Central heard a heartbeat in the last 30 seconds (`app/server/fleet.mjs:102-111`). Every heartbeat, keepalive, idle packet and most deadlines below exist to cope with that.
 
 **Proposal:**
 - Fleet servers become mesh peers on held connections to Relay.
@@ -42,7 +42,7 @@ The **K** column marks the items this retires outright. **Intent** is why the cl
 
 | ID | Where | Clock | Intent | Proposal | K | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| A1 | `vision/server/fleet.mjs:98-111` | Server presence expires 30 s after the last heartbeat; grace periods for new enrollments | Show which servers are online and drop one that stops reporting; the grace lets a new enrollment appear before its first heartbeat | Presence is the held connection; leaving is its close or a `route.gone` | ✓ | Done in code, not deployed: presence reads Relay\'s mesh link (FMVision `9d72bf0882`); Vision trusts it; retirement checks refuse a bound server |
+| A1 | `app/server/fleet.mjs:98-111` | Server presence expires 30 s after the last heartbeat; grace periods for new enrollments | Show which servers are online and drop one that stops reporting; the grace lets a new enrollment appear before its first heartbeat | Presence is the held connection; leaving is its close or a `route.gone` | ✓ | Done in code, not deployed: presence reads Relay\'s mesh link (FMVision `9d72bf0882`); Vision trusts it; retirement checks refuse a bound server |
 | A2 | `deploy/crew_connector.py:376-398` | Relay heartbeat that must be acknowledged; 5 s read timeout used as a ping loop | Notice a dead link to Relay even while the connector is busy sending (its comment: outbound traffic must not mask a dead link) | The connection's close is the event; no ping | ✓ |  |
 | A3 | `deploy/vmfactory_hub.py:609` | WebSocket ping every 15 s | Notice a dead client, and keep idle connections alive through proxies and home routers that drop them | Remove; a send that fails finds the client gone | ✓ | Approved |
 | A4 | `Weave/tools/crew/communication_daemon.py:258` | WebSocket ping every 15 s | Notice a dead hub connection, and keep it alive through routers and proxies | Remove; same | ✓ | Approved |
@@ -53,22 +53,22 @@ The **K** column marks the items this retires outright. **Intent** is why the cl
 | A9 | `Weave/tools/crew/weave_routes.py:93-97` | Wakes every 20 s with nothing to do | A safety net: pick up work that arrived without waking the loop | Wake only when the inbox or a worker sets the event | |  |
 | A10 | `deploy/tracker-primary/local.relay.tracker-socket.plist:22-24` | SSH keepalive every 15 s, gone after 3 | Keep the tracker tunnel open and reconnect it when the Mac–Relay path dies | The Mac becomes a mesh node; the tunnel ends on `route.gone` | ✓ |  |
 | A11 | `deploy/proxy-stage/relay-communication-legacy-bridge.service:11` | SSH keepalive every 10 s, gone after 3 | Keep the legacy bridge open and reconnect it when its path dies | Same; retire the bridge with the legacy path | ✓ |  |
-| A12 | `vision/server/live-comms.mjs:23-24`, `vision/valence/service.mjs:18-19` | SSH keepalive every 10 s, gone after 2; 8 s connect limit | Stop showing the feed as live when the path to Miami dies; fail fast when Miami is unreachable | The Mac as a mesh node; the feed ends on `route.gone` | ✓ |  |
-| A13 | `vision/install-monitor.py:70` | SSH keepalive every 30 s | Notice when the monitor installer's session to Miami dies | Same | ✓ |  |
+| A12 | `app/server/live-comms.mjs:23-24`, `app/valence/service.mjs:18-19` | SSH keepalive every 10 s, gone after 2; 8 s connect limit | Stop showing the feed as live when the path to Miami dies; fail fast when Miami is unreachable | The Mac as a mesh node; the feed ends on `route.gone` | ✓ |  |
+| A13 | `app/install-monitor.py:70` | SSH keepalive every 30 s | Notice when the monitor installer's session to Miami dies | Same | ✓ |  |
 
 ## B. Sampling timers (polling)
 
 | ID | Where | Clock | Intent | Proposal | K | Status |
 | --- | --- | --- | --- | --- | --- | --- |
 | B1 | `deploy/relay-path-watch.timer:5`, `relay-path-watch.py:31` | Checks service and TLS ingress paths every minute; 5 s probe limit | Catch a broken service or TLS ingress path on Relay before users do | Unit state changes and certificate renewals are events (systemd D-Bus, the renewal hook); probe once on deploy | |  |
-| B2 | `vision/server/fleet.mjs:317-329` | `watchRelay` samples health, consumers, rentals and the fleet every 30 s | Keep health, consumer results and the Activity history current without anyone asking | Fleet from presence events; each consumer reports its own outcome as an event; rentals read on request | ✓ (fleet) |  |
-| B3 | `vision/server/fleet.mjs:276-299` | Consumer follow-up "re-observe" windows (150 s recovery) | Re-check a failed consumer soon to see whether it recovered | Gone with B2: consumers report when something changes | |  |
-| B4 | `vision/server/fleet.mjs:333-336` | Consumer observation is stale after 390 s | Never show an old consumer result as current | Gone with B2 | |  |
-| B5 | `vision/src/main.js:22, 515-517` | Fleet page refreshes every 15 s | Keep the Fleet page current | One server-sent event stream from Vision's server; the page renders on events | |  |
-| B6 | `vision/src/operations.js:518` | Activity page reloads every 15 s | Keep the Activity page current | Same stream | |  |
-| B7 | `vision/src/protocol.js:286` | Protocol page refreshes every 30 s | Keep the Protocol page current | The server watches the source files and pushes changes | |  |
+| B2 | `app/server/fleet.mjs:317-329` | `watchRelay` samples health, consumers, rentals and the fleet every 30 s | Keep health, consumer results and the Activity history current without anyone asking | Fleet from presence events; each consumer reports its own outcome as an event; rentals read on request | ✓ (fleet) |  |
+| B3 | `app/server/fleet.mjs:276-299` | Consumer follow-up "re-observe" windows (150 s recovery) | Re-check a failed consumer soon to see whether it recovered | Gone with B2: consumers report when something changes | |  |
+| B4 | `app/server/fleet.mjs:333-336` | Consumer observation is stale after 390 s | Never show an old consumer result as current | Gone with B2 | |  |
+| B5 | `app/src/main.js:22, 515-517` | Fleet page refreshes every 15 s | Keep the Fleet page current | One server-sent event stream from Vision's server; the page renders on events | |  |
+| B6 | `app/src/operations.js:518` | Activity page reloads every 15 s | Keep the Activity page current | Same stream | |  |
+| B7 | `app/src/protocol.js:286` | Protocol page refreshes every 30 s | Keep the Protocol page current | The server watches the source files and pushes changes | |  |
 | B8 | `deploy/vmfactory_hub.py:751-756` | Re-checks a viewer's authorization every 30 s | Stop serving a viewer soon after its access is revoked | Revocation is an event that closes the viewer (see F) | ✓ |  |
-| B9 | `vision/compare-ingress.py:37`, `vision/qualify-monitor.py:78` | Sleep-to-the-minute measurement loops | Measure ingress and monitor behavior at a steady cadence for comparison | Measure real events from their stamps; these are qualification tools, so lower priority | |  |
+| B9 | `app/compare-ingress.py:37`, `app/qualify-monitor.py:78` | Sleep-to-the-minute measurement loops | Measure ingress and monitor behavior at a steady cadence for comparison | Measure real events from their stamps; these are qualification tools, so lower priority | |  |
 | B10 | `deploy/agent_notifications.py:89-91` | Sleeps until the next scheduled stop flush | Deliver queued stop notifications when they fall due | See E5 | |  |
 
 ## C. Deadlines that guess something is gone
@@ -82,26 +82,26 @@ The common replacement:
 
 | ID | Where | Clock | Intent | Proposal | Status |
 | --- | --- | --- | --- | --- | --- |
-| C1 | `vision/src/main.js:332, 383, 411, 465, 487` | Request timeouts of 14, 22, 23, 55 and 35 s | Never leave the page waiting forever on a server that does not answer | Abort on navigation only; the server answers or its stream reports the failure |  |
-| C2 | `vision/src/database.js:367, 394, 436` | 13, 4 and 10 s | Same | Same |  |
-| C3 | `vision/src/operations.js:85, 115, 446` | 10, 55 and 10 s | Same | Same |  |
-| C4 | `vision/src/member-permissions.js:39, 81`; `individual-permissions.js:39, 54` | 13–30 s | Same | Same |  |
-| C5 | `vision/src/crew-records.js:7`; `assignments.js:423, 499`; `protocol.js:213` | 10–54 s | Same | Same |  |
+| C1 | `app/src/main.js:332, 383, 411, 465, 487` | Request timeouts of 14, 22, 23, 55 and 35 s | Never leave the page waiting forever on a server that does not answer | Abort on navigation only; the server answers or its stream reports the failure |  |
+| C2 | `app/src/database.js:367, 394, 436` | 13, 4 and 10 s | Same | Same |  |
+| C3 | `app/src/operations.js:85, 115, 446` | 10, 55 and 10 s | Same | Same |  |
+| C4 | `app/src/member-permissions.js:39, 81`; `individual-permissions.js:39, 54` | 13–30 s | Same | Same |  |
+| C5 | `app/src/crew-records.js:7`; `assignments.js:423, 499`; `protocol.js:213` | 10–54 s | Same | Same |  |
 
 ### C.2 Vision server
 
 | ID | Where | Clock | Intent | Proposal | K | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| C6 | `vision/server/fleet.mjs:159-195` | Fleet directory read: 20 s budget, 70% first attempt, 200 ms backoff | Bound how long a fleet read takes, and ride out a brief failure | Presence is pushed; no read loop | ✓ |  |
-| C7 | `vision/server/fleet.mjs:353, 370, 382` | 8 s Central call; 3 s and 2 s limits on the local policy script | Never hang on Central or on a stuck local script | Caller lifetime; the local script ends on its own | |  |
-| C8 | `vision/server/crew-desk.mjs:4, 65-77, 106` | Crew message: 8 s ready, 40 s overall, 8 s handshake | Report a Crew message as unavailable or unconfirmed instead of waiting forever | Send over a held connection; the outcome is its receipt event; a close is a fault with an alternate route | ✓ |  |
-| C9 | `vision/server/health.mjs:31-68, 96-140, 167, 200` | Viewer stream and HTTP probes 8 s; head start timer; `vastai` 10 s | Turn a hung probe into a failed check | Services report readiness as events; on-demand probes use one-shot sockets and the caller's lifetime | |  |
-| C10 | `vision/server/weave.mjs:35` | Weave stream closes after 10 s | End a stream whose upstream never answers | Ends on its own events or the page leaving | |  |
-| C11 | `vision/server/account-dots.mjs:46, 78, 82` | 20 s fetch; 1 s race; catalog treated as expired after 120 s | Never block account data on a slow catalog; never show provider status that may be out of date | Catalog pushed on change; no expiry guess | |  |
-| C12 | `vision/server/crew-rank.mjs:39, 83`; `directory-fields.mjs:13`; `coordination-grants.mjs:25` | 3.5–11 s | Never hang on Central | Caller lifetime; one-shot sockets | |  |
-| C13 | `vision/server/permission-role.mjs:22-24`; `database-sync.mjs:36-38`; `operator.mjs:34, 43` | SSH connect 4–5 s, run 7–15 s; `ping` 2 s | Fail fast when a host is unreachable over SSH | SSH over the mesh path; the command's own end | ✓ (path) |  |
-| C14 | `vision/server/fauna-probe.mjs:46`; `fauna_studio_probe.py:120, 147-148` | 10 s run; 0.5, 4, 7 and 8 s socket limits | Turn a stuck Fauna probe into a failed check with a reason | Fauna reports its stream's readiness as an event | |  |
-| C15 | `vision/server/backlog-proxy.mjs:41`; `fleet-costs.mjs:22` | 4 s proxy; 18 s cost script | Never hang the backlog proxy or the cost page | Caller lifetime | |  |
+| C6 | `app/server/fleet.mjs:159-195` | Fleet directory read: 20 s budget, 70% first attempt, 200 ms backoff | Bound how long a fleet read takes, and ride out a brief failure | Presence is pushed; no read loop | ✓ |  |
+| C7 | `app/server/fleet.mjs:353, 370, 382` | 8 s Central call; 3 s and 2 s limits on the local policy script | Never hang on Central or on a stuck local script | Caller lifetime; the local script ends on its own | |  |
+| C8 | `app/server/crew-desk.mjs:4, 65-77, 106` | Crew message: 8 s ready, 40 s overall, 8 s handshake | Report a Crew message as unavailable or unconfirmed instead of waiting forever | Send over a held connection; the outcome is its receipt event; a close is a fault with an alternate route | ✓ |  |
+| C9 | `app/server/health.mjs:31-68, 96-140, 167, 200` | Viewer stream and HTTP probes 8 s; head start timer; `vastai` 10 s | Turn a hung probe into a failed check | Services report readiness as events; on-demand probes use one-shot sockets and the caller's lifetime | |  |
+| C10 | `app/server/weave.mjs:35` | Weave stream closes after 10 s | End a stream whose upstream never answers | Ends on its own events or the page leaving | |  |
+| C11 | `app/server/account-dots.mjs:46, 78, 82` | 20 s fetch; 1 s race; catalog treated as expired after 120 s | Never block account data on a slow catalog; never show provider status that may be out of date | Catalog pushed on change; no expiry guess | |  |
+| C12 | `app/server/crew-rank.mjs:39, 83`; `directory-fields.mjs:13`; `coordination-grants.mjs:25` | 3.5–11 s | Never hang on Central | Caller lifetime; one-shot sockets | |  |
+| C13 | `app/server/permission-role.mjs:22-24`; `database-sync.mjs:36-38`; `operator.mjs:34, 43` | SSH connect 4–5 s, run 7–15 s; `ping` 2 s | Fail fast when a host is unreachable over SSH | SSH over the mesh path; the command's own end | ✓ (path) |  |
+| C14 | `app/server/fauna-probe.mjs:46`; `fauna_studio_probe.py:120, 147-148` | 10 s run; 0.5, 4, 7 and 8 s socket limits | Turn a stuck Fauna probe into a failed check with a reason | Fauna reports its stream's readiness as an event | |  |
+| C15 | `app/server/backlog-proxy.mjs:41`; `fleet-costs.mjs:22` | 4 s proxy; 18 s cost script | Never hang the backlog proxy or the cost page | Caller lifetime | |  |
 | C16 | `manager/Edges.swift:533-534`; `Admission.swift:56` | Relay Manager requests 8 and 12 s | Never leave Relay Manager waiting | Bind to the view's lifetime | |  |
 
 ### C.3 Relay daemons
@@ -139,7 +139,7 @@ These guard an operator's terminal, so Ctrl-C is the event. Lower priority.
 | --- | --- | --- | --- | --- | --- | --- |
 | D1 | `Weave/tools/crew/communication_daemon.py:288` | Reconnect after a sleep, doubling to 30 s | Reconnect after a failure without hammering the hub | Reconnect when the hub is back: its connect, or a `route.up` notice | ✓ |  |
 | D2 | `deploy/crew_connector.py:304, 413` | Reconnect after a sleep, doubling to 15 s | Same | Same | ✓ |  |
-| D3 | `vision/server/fleet.mjs:166, 195` | Directory read retry after 200 ms | Ride out a brief directory failure | Gone with C6 | ✓ |  |
+| D3 | `app/server/fleet.mjs:166, 195` | Directory read retry after 200 ms | Ride out a brief directory failure | Gone with C6 | ✓ |  |
 | D4 | `deploy/agent_notifications.py:101-102` | Push delivery retried up to 6 attempts | Get a push through when the provider is briefly unavailable | The push provider's reply is the event; retry when the device next registers or the provider says to | |  |
 
 ## E. Uncertain outcomes and timed guesses about intent
@@ -159,7 +159,7 @@ These guard an operator's terminal, so Ctrl-C is the event. Lower priority.
 | --- | --- | --- | --- | --- | --- | --- |
 | F1 | `Weave/tools/crew/crew_roster_replica.py:179, 223` | Re-authorizes every 25 s of idle | Cut off a subscriber soon after its access is revoked | The authority pushes revocation; the stream closes on it | ✓ |  |
 | F2 | `deploy/vmfactory_hub.py:751-756` | Re-authorizes viewers every 30 s | Cut off a viewer soon after its access is revoked | Same | ✓ |  |
-| F3 | `Weave/tools/crew/communication_guard.py:169`; `vision/server/fleet.mjs:386` | Policy treated as expired when its verification is old | Refuse to act on policy that may no longer be current | Keep `validUntil` as a declared lifetime set by the authority; renew by pushing the next revision before it lapses |  |
+| F3 | `Weave/tools/crew/communication_guard.py:169`; `app/server/fleet.mjs:386` | Policy treated as expired when its verification is old | Refuse to act on policy that may no longer be current | Keep `validUntil` as a declared lifetime set by the authority; renew by pushing the next revision before it lapses |  |
 
 ## G. Lock waits
 
@@ -169,7 +169,7 @@ Proposal for all of these: one writer per database, owned by one daemon, with WA
 | --- | --- | --- | --- | --- |
 | G1 | `Weave/tools/crew/communication_daemon.py:15, 213` | Busy timeout 3 s | Avoid failing when another process briefly holds the database lock |  |
 | G2 | `Weave/tools/crew/weave_routes.py:15`; `weave_runtime.py:104`; `weave_learning.py:39`; `communication_guard.py:227` | 2–10 s | Same |  |
-| G3 | `vision/server/activity.mjs:12`; `database-sync.mjs:13` | 2 s | Same |  |
+| G3 | `app/server/activity.mjs:12`; `database-sync.mjs:13` | 2 s | Same |  |
 | G4 | `deploy/crew_director.py:95`; `crew_skills.py:56`; `studio-workers/registry.py:13`; `worker.py:18`; `tracker-mirror/sync.py:55`; `tracker-primary/snapshot.py:14, 28`; `proxy-stage/readers.py:21`; `cli/relay_handoff.py:46`; `cli/retire_servers.py:116`; `Weave/tools/project-entry/project_entry.py:58` | 2–15 s | Same |  |
 
 ## H. Keep: declared lifetimes and rhythms
@@ -181,7 +181,7 @@ These are not guesses. Each is a lifetime declared in advance and known to every
 | `deploy/chat_router.py:525-535` | Invitation codes live 600 s |
 | `cli/mobile.py:191-198` | Pairing codes live 120 s, 5 attempts |
 | `deploy/device_dot_scope.py:70-118` | Owner leases carry `expiresAt` |
-| `vision/server/permission-matrix.py:67` | Grants carry `expiresAt` |
+| `app/server/permission-matrix.py:67` | Grants carry `expiresAt` |
 | `deploy/crew_delivery_receipts.py:38-127` | Receipt retention |
 | `deploy/install_enrollment.py:147` | Pending installations expire |
 | `cli/mobile.py:122-124` | Cached client lives 240 s. Confirm this is a declared lifetime, not a freshness guess |
@@ -192,8 +192,8 @@ These are not guesses. Each is a lifetime declared in advance and known to every
 
 These are not about anything being gone.
 
-- `vision/src/crew-card.js:48` (180 ms input debounce), `record-ui.js:21` (label resets after 1.8 s), `operations.js:505` (releases a download URL), `network-scene.js:86` (idle animation frame).
-- `vision/src/topology.js:487` re-renders as activity ages, for the "observed in the last N s" label. Showing the event's own time would remove it.
+- `app/src/crew-card.js:48` (180 ms input debounce), `record-ui.js:21` (label resets after 1.8 s), `operations.js:505` (releases a download URL), `network-scene.js:86` (idle animation frame).
+- `app/src/topology.js:487` re-renders as activity ages, for the "observed in the last N s" label. Showing the event's own time would remove it.
 - `TimeoutStopSec=8` (`deploy/dots-vmfactory.service:13`, `proxy-stage/relay-communication.service:17`), `shutdown_timeout=2` (`vmfactory_hub.py:1028`, `relay-communication-main.py:7`), `TimeoutStartSec=20s` (`relay-path-watch.service:8`). These are a service manager's bound on stopping. Keep them as declared bounds, and make the daemons exit promptly on SIGTERM so the bound never fires.
 - Valence's Node timers, `socket.setTimeout` and `AbortSignal.timeout` are Node's API surface: kept, and discouraged for services.
 
