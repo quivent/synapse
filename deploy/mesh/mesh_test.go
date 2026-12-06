@@ -280,7 +280,8 @@ func meshNodes(t *testing.T, names ...string) map[string]*node {
 				cfg.Peers[peer] = nodes[peer].listener.Addr().String()
 			}
 		}
-		n.m = &mesh{cfg: cfg, series: map[string]*series{}, observed: map[string]observation{}, heard: map[string][]string{}}
+		n.m = &mesh{cfg: cfg, series: map[string]*series{}, observed: map[string]observation{}, heard: map[string][]string{},
+			changed: make(chan struct{}, 1)}
 		for peer := range cfg.Peers {
 			n.m.series[peer] = &series{}
 		}
@@ -361,5 +362,52 @@ func TestFirstNoticerBroadcastsRouteGone(t *testing.T) {
 		if !strings.Contains(string(data), want) {
 			t.Fatalf("status %s lacks %s", data, want)
 		}
+	}
+}
+
+func TestArtifactAboveTheCeilingIsRefused(t *testing.T) {
+	p := newPair(t, false)
+	large := make([]byte, maxArtifactBytes+1)
+	hash := sha256.Sum256(large)
+	digest := hex.EncodeToString(hash[:])
+	if err := os.WriteFile(filepath.Join(p.receiver.receipts, "..", "artifacts", digest), large, 0600); err != nil {
+		t.Fatal(err)
+	}
+	reply := p.sender.send[testRecipient].request(p.sender, eventRequest{Kind: "artifact.verify", ID: newID(), Digest: digest})
+	if reply.Result == nil || reply.Result.Disposition != "refused" {
+		t.Fatalf("expected the oversized artifact refused, got %+v", reply)
+	}
+}
+
+func TestStatusIsPublishedOnEventsOnly(t *testing.T) {
+	nodes := meshNodes(t, "alpha", "bravo")
+	alpha := nodes["alpha"].m
+	published := func() bool {
+		select {
+		case <-alpha.changed:
+			return true
+		default:
+			return false
+		}
+	}
+	eventually(t, "bravo up", func() bool {
+		alpha.mu.Lock()
+		defer alpha.mu.Unlock()
+		return alpha.series["bravo"].up
+	})
+	// A collection round completes once every connected peer has reported.
+	for published() {
+	}
+	eventually(t, "a collection round", published)
+	for published() {
+	}
+	nodes["bravo"].stop()
+	eventually(t, "the route going publishes", published)
+	for published() {
+	}
+	// With bravo gone nothing changes: no further snapshot is asked for.
+	time.Sleep(10 * time.Duration(alpha.cfg.Rhythm.SlotMS) * time.Millisecond)
+	if published() {
+		t.Fatal("status published without an event")
 	}
 }

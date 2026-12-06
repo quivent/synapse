@@ -24,7 +24,9 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -107,13 +109,35 @@ type mesh struct {
 	observed map[string]observation
 	heard    map[string][]string // peer -> routes it reports gone
 	events   *eventService
+	// Status is published on events: a route coming or going, a peer's gone list changing, a completed collection
+	// round, this node's report being collected, a fault or a break. A send here asks the writer for one snapshot.
+	changed   chan struct{}
+	collected map[string]bool
 }
 
-func (m *mesh) update(to string, rtt time.Duration) {
+func (m *mesh) publish() {
+	if m.changed == nil {
+		return
+	}
+	select {
+	case m.changed <- struct{}{}:
+	default:
+	}
+}
+
+// update records an answer from a peer. Any answer means the route is up; only a plain probe's round trip is a
+// latency sample, since a collection probe also carries the peer's report.
+func (m *mesh) update(to string, rtt time.Duration, sample bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.series[to]
+	if !s.up {
+		defer m.publish()
+	}
 	s.up, s.seen = true, true
+	if !sample {
+		return
+	}
 	if len(s.samples) < window {
 		s.samples = append(s.samples, rtt.Microseconds())
 		return
@@ -133,8 +157,36 @@ func (m *mesh) lost(to string) {
 	s.next = 0
 	delete(m.observed, to)
 	m.mu.Unlock()
-	if was && m.events != nil {
-		m.events.routeGone(to)
+	if was {
+		if m.events != nil {
+			m.events.routeGone(to)
+		}
+		m.publish()
+	}
+}
+
+// collect stores a peer's report. When every connected peer has reported since the last snapshot, the round is
+// complete and the snapshot goes out.
+func (m *mesh) collect(from string, r report) {
+	m.mu.Lock()
+	m.observed[from] = observation{report: r, at: time.Now()}
+	if m.collected == nil {
+		m.collected = map[string]bool{}
+	}
+	m.collected[from] = true
+	complete := true
+	for name, s := range m.series {
+		if s.up && !m.collected[name] {
+			complete = false
+			break
+		}
+	}
+	if complete {
+		clear(m.collected)
+	}
+	m.mu.Unlock()
+	if complete {
+		m.publish()
 	}
 }
 
@@ -203,16 +255,22 @@ func (m *mesh) serve(conn *tls.Conn) {
 			return
 		}
 		m.mu.Lock()
+		changed := !slices.Equal(m.heard[from], in.Gone)
 		if len(in.Gone) == 0 {
 			delete(m.heard, from)
 		} else {
 			m.heard[from] = in.Gone
 		}
 		m.mu.Unlock()
+		if changed {
+			m.publish()
+		}
 		answer := pong{Sequence: in.Sequence}
 		if in.Collect {
 			r := m.local()
 			answer.Report = &r
+			// The collector just took this node's report; the local snapshot carries the same figures.
+			m.publish()
 		}
 		if out.Encode(answer) != nil {
 			return
@@ -268,13 +326,9 @@ func (m *mesh) exchange(ctx context.Context, id, address string, client *tls.Con
 		if json.Unmarshal(scan.Bytes(), &response) != nil || response.Sequence != seq {
 			return fmt.Errorf("unexpected peer response")
 		}
-		if !collect {
-			m.update(id, rtt)
-		}
+		m.update(id, rtt, !collect)
 		if collect && response.Report != nil && response.Report.ID == id {
-			m.mu.Lock()
-			m.observed[id] = observation{report: *response.Report, at: time.Now()}
-			m.mu.Unlock()
+			m.collect(id, *response.Report)
 		}
 		select {
 		case <-ctx.Done():
@@ -313,12 +367,15 @@ func (m *mesh) snapshot(path string) error {
 		events = &status
 	}
 	value := struct {
-		At      int64               `json:"at_ms"`
+		At int64 `json:"at_ms"`
+		// The daemon that wrote this. A reader learns it has exited from the kernel, not from the file's age.
+		PID     int                 `json:"pid"`
+		Start   string              `json:"start,omitempty"`
 		Rhythm  rhythm              `json:"rhythm"`
 		Reports []report            `json:"reports"`
 		Gone    map[string][]string `json:"gone,omitempty"`
 		Events  *eventStatus        `json:"events,omitempty"`
-	}{time.Now().UnixMilli(), rhythm{int(m.cfg.Rhythm.slot() / time.Millisecond), int(m.cfg.Rhythm.window() / m.cfg.Rhythm.slot())}, reports, gone, events}
+	}{time.Now().UnixMilli(), os.Getpid(), processStart(), rhythm{int(m.cfg.Rhythm.slot() / time.Millisecond), int(m.cfg.Rhythm.window() / m.cfg.Rhythm.slot())}, reports, gone, events}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -374,7 +431,8 @@ func run(dir string) error {
 	if err != nil {
 		return err
 	}
-	m := mesh{series: map[string]*series{}, observed: map[string]observation{}, heard: map[string][]string{}}
+	m := mesh{series: map[string]*series{}, observed: map[string]observation{}, heard: map[string][]string{},
+		changed: make(chan struct{}, 1)}
 	if err = json.Unmarshal(data, &m.cfg); err != nil {
 		return err
 	}
@@ -412,6 +470,7 @@ func run(dir string) error {
 			return err
 		}
 		defer m.events.close()
+		m.events.changed = m.publish
 		if len(m.events.receive) > 0 {
 			server.NextProtos = []string{eventALPN}
 		}
@@ -435,23 +494,31 @@ func run(dir string) error {
 		<-ctx.Done()
 		listener.Close()
 	}()
+	status := filepath.Join(dir, "status.json")
+	written := make(chan struct{})
+	m.publish()
 	go func() {
-		ticker := time.NewTicker(time.Second)
-		defer ticker.Stop()
+		defer close(written)
 		for {
-			if err := m.snapshot(filepath.Join(dir, "status.json")); err != nil {
-				log.Print(err)
-			}
 			select {
 			case <-ctx.Done():
+				// A clean exit takes its status with it; a crash is seen by the reader through the process.
+				os.Remove(status)
 				return
-			case <-ticker.C:
+			case <-m.changed:
+				if err := m.snapshot(status); err != nil {
+					log.Print(err)
+				}
 			}
 		}
 	}()
+	defer func() { stop(); <-written }()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
 			return err
 		}
 		go m.serve(conn.(*tls.Conn))
@@ -486,4 +553,22 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+}
+
+// processStart identifies this process beyond its PID, so a reader is not fooled by a reused PID. On Linux it is the
+// start time field of /proc/self/stat; elsewhere it is empty.
+func processStart() string {
+	stat, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		return ""
+	}
+	end := strings.LastIndexByte(string(stat), ')')
+	if end < 0 {
+		return ""
+	}
+	fields := strings.Fields(string(stat[end+1:]))
+	if len(fields) < 20 {
+		return ""
+	}
+	return fields[19]
 }

@@ -30,7 +30,7 @@ import (
 const (
 	eventALPN        = "relay-mesh-events/1"
 	eventFrameLimit  = 4096
-	maxArtifactBytes = 64 << 20
+	maxArtifactBytes = 16 << 10 // the ecosystem's ceiling, the same as a Valence request body
 )
 
 var (
@@ -116,6 +116,7 @@ type eventService struct {
 	inMu        sync.Mutex
 	inbound     map[string]net.Conn
 	window      time.Duration // the mesh's declared rhythm: a handshake has this long, like a probe
+	changed     func()        // tells the mesh its status changed
 	// Exercise hook: when it returns true the receiver closes the connection instead of replying.
 	dropReply func() bool
 }
@@ -189,6 +190,9 @@ func (service *eventService) fault(event, observed, peer, route string) routeFau
 	line, _ := json.Marshal(record)
 	service.faultMu.Lock()
 	defer service.faultMu.Unlock()
+	if service.changed != nil {
+		defer service.changed()
+	}
 	service.faultCount++
 	file, err := os.OpenFile(service.faultPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
 	if err == nil {
@@ -445,8 +449,11 @@ func (service *eventService) verify(digest string) string {
 	if errors.Is(err, os.ErrNotExist) {
 		return "missing"
 	}
-	if err != nil || !stat.Mode().IsRegular() || stat.Size() > maxArtifactBytes {
+	if err != nil || !stat.Mode().IsRegular() {
 		return "unreadable"
+	}
+	if stat.Size() > maxArtifactBytes {
+		return "refused"
 	}
 	file, err := service.artifacts.Open(digest)
 	if err != nil {
@@ -454,13 +461,16 @@ func (service *eventService) verify(digest string) string {
 	}
 	defer file.Close()
 	stat, err = file.Stat()
-	if err != nil || !stat.Mode().IsRegular() || stat.Size() > maxArtifactBytes {
+	if err != nil || !stat.Mode().IsRegular() {
 		return "unreadable"
 	}
 	hash := sha256.New()
 	n, err := io.Copy(hash, io.LimitReader(file, maxArtifactBytes+1))
-	if err != nil || n > maxArtifactBytes {
+	if err != nil {
 		return "unreadable"
+	}
+	if stat.Size() > maxArtifactBytes || n > maxArtifactBytes {
+		return "refused"
 	}
 	if hex.EncodeToString(hash.Sum(nil)) != digest {
 		return "mismatch"
@@ -666,6 +676,9 @@ func (peer *eventPeer) request(service *eventService, event eventRequest) submit
 	peer.broken = "event " + event.ID + " was sent and no route confirmed it"
 	broken = peer.broken
 	peer.connMu.Unlock()
+	if service.changed != nil {
+		service.changed()
+	}
 	return submitResult{Error: "route_broken", Broken: broken, Faults: faults}
 }
 

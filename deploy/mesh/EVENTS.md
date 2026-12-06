@@ -11,7 +11,7 @@ On the originating node, add `"events": {"send_to": ["worker"]}` to its mesh con
 
 Declare an alternate route for a destination with `"alternates": {"worker": "198.51.100.27:7443"}`: a second address that presents the same certificate name. With no alternate, a send whose outcome is unknown breaks the route.
 
-Place the artifact under the receiver’s configuration directory at `artifacts/<sha256>`. The directory is private to the daemon. The artifact must be a regular file no larger than 64 MiB. Run the command as the originating daemon’s user with a fresh event UUID.
+Place the artifact under the receiver’s configuration directory at `artifacts/<sha256>`. The directory is private to the daemon. The artifact must be a regular file no larger than 16 KiB, the same ceiling as a Valence request body. A larger one is refused: the result’s disposition is `refused`. Run the command as the originating daemon’s user with a fresh event UUID.
 
 ```sh
 /tmp/relay-mesh -config-dir /var/lib/relay-mesh -event-to worker -event-id "$event_id" -sha256 "$digest"
@@ -38,6 +38,10 @@ If no route confirms an event that was sent, the destination is broken. It refus
 An event that never left (every route refused the connect) is certain, not broken: the command reports `peer_unavailable`.
 
 Faults are appended to `event-faults.jsonl` in the configuration directory. `status.json` carries their count and any broken destinations under `events`.
+
+## Status
+
+`status.json` is written on events, never on a timer: a route coming up or going, a peer’s gone list changing, a fault or a break, and a completed collection round (every connected peer has reported since the last snapshot; on a node that is not the collector, the collector taking its report). It names the daemon that wrote it with `pid` and, on Linux, the process `start` time. A reader learns that the daemon has exited from the kernel (a pidfd), not from the file’s age. A clean exit removes the file.
 
 ## Stamps
 
