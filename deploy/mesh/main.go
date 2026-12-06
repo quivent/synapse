@@ -97,7 +97,6 @@ type mesh struct {
 	learned    map[string]string
 	advertised map[string]string // where each member says it is reached, from its own announcement
 	reversing  map[string]bool
-	announced  map[string]bool
 	introduced map[string]bool
 }
 
@@ -203,13 +202,10 @@ func (m *mesh) introduce(name string) {
 	m.mu.Unlock()
 }
 
-// announce tells a member where this node is reached, once per member per start.
+// announce tells a member where this node is reached, each time a link to it comes up: the member may have restarted
+// and forgotten. Members pass it on only when it changes what they know.
 func (m *mesh) announce(peer string) {
-	m.mu.Lock()
-	done := m.announced[peer]
-	m.announced[peer] = true
-	m.mu.Unlock()
-	if p := m.events.peer(peer); p != nil && !done {
+	if p := m.events.peer(peer); p != nil {
 		go p.notify(notice{State: "joined", Route: m.cfg.ID, Address: m.advertise()})
 	}
 }
@@ -278,7 +274,7 @@ func newMesh(dir string, cfg config, client *tls.Config) (*mesh, error) {
 	m := &mesh{cfg: cfg, links: map[string]*linkState{}, observed: map[string]report{}, heard: map[string]map[string]bool{},
 		changed: make(chan struct{}, 1), handshakes: make(chan struct{}, handshakeCapacity), dir: dir,
 		learned: map[string]string{}, advertised: map[string]string{}, reversing: map[string]bool{},
-		announced: map[string]bool{}, introduced: map[string]bool{}}
+		introduced: map[string]bool{}}
 	for id := range cfg.Peers {
 		if !nodeName.MatchString(id) || id == cfg.ID {
 			return nil, fmt.Errorf("invalid peer")
