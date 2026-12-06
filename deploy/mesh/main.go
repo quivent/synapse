@@ -579,6 +579,37 @@ func makeCSR(dir, id string) error {
 	return pem.Encode(os.Stdout, &pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr})
 }
 
+// checkConfig builds the node from its configuration exactly as a start does, then stops: run it before restarting a
+// node whose configuration changed, so a mistake is found there and not by a crash loop.
+func checkConfig(dir string) error {
+	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
+	if err != nil {
+		return err
+	}
+	var cfg config
+	if err = json.Unmarshal(data, &cfg); err != nil {
+		return err
+	}
+	cert, err := tls.LoadX509KeyPair(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
+	if err != nil {
+		return err
+	}
+	caPEM, err := os.ReadFile(filepath.Join(dir, "ca.pem"))
+	if err != nil {
+		return err
+	}
+	ca := x509.NewCertPool()
+	if !ca.AppendCertsFromPEM(caPEM) {
+		return fmt.Errorf("invalid mesh CA")
+	}
+	m, err := newMesh(dir, cfg, &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: ca, MinVersion: tls.VersionTLS13})
+	if err != nil {
+		return err
+	}
+	m.events.close()
+	return nil
+}
+
 func run(dir string) error {
 	data, err := os.ReadFile(filepath.Join(dir, "config.json"))
 	if err != nil {
@@ -679,10 +710,16 @@ func main() {
 	digest := flag.String("sha256", "", "expected artifact SHA-256")
 	restore := flag.String("route-restore", "", "clear a broken route to this peer")
 	evidence := flag.String("evidence", "", "what repaired the route")
+	check := flag.Bool("check", false, "validate the configuration in -config-dir as a start would, without starting")
 	flag.Parse()
 	var err error
 	if *lab {
 		err = runPreviewLab(*labRecover, os.Stdout)
+	} else if *check {
+		err = checkConfig(*dir)
+		if err == nil {
+			fmt.Println("configuration valid")
+		}
 	} else if *csr != "" {
 		err = makeCSR(*dir, *csr)
 	} else if *eventTo != "" {

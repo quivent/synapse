@@ -130,3 +130,13 @@ func TestPeerGoneEndsItsStreamsAtOnce(t *testing.T) {
 		t.Fatalf("the close took %v", waited)
 	}
 }
+
+// A service or forward naming a member this node has not learned yet must not stop the node from starting.
+func TestServicesAndForwardsMayNameMembersLearnedLater(t *testing.T) {
+	cfg := config{ID: "alpha", Peers: map[string]string{"bravo": "127.0.0.1:1"},
+		Services: map[string]serviceConfig{"register": {Address: "127.0.0.1:2", Peers: []string{"later"}}},
+		Forwards: []forwardConfig{{Listen: "127.0.0.1:3", Peer: "later", Service: "register"}}}
+	if _, err := newForwarder(&mesh{}, cfg); err != nil {
+		t.Fatalf("a learned member must be nameable: %v", err)
+	}
+}

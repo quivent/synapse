@@ -110,6 +110,8 @@ The protocol has a Doctor role: it tends the peer the Authority took out of serv
 
 ## Rollout
 
+Before restarting a node whose configuration changed, run `relay-mesh -check -config-dir DIR` as the mesh user: it builds the node exactly as a start would and stops, so a mistake is found there and not by a crash loop. A service or forward may name a member the node only learns from a join; it opens once that member is known.
+
 Nodes of the earlier version still probe on a timer. This version answers their probes and asks nothing; delete that responder once every node runs this one. Receivers still answer `artifact.result.read` lookups from senders of the earlier version. This version resends the event instead.
 
 Connections in their TLS handshake have no deadline. A declared capacity of 64 bounds them; a node at capacity closes new connections until one finishes.

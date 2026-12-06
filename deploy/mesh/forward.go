@@ -61,15 +61,17 @@ func newForwarder(m *mesh, cfg config) (*forwarder, error) {
 		if !nodeName.MatchString(name) || !loopback(service.Address) {
 			return nil, fmt.Errorf("service %q must name a loopback address", name)
 		}
+		// A service may name any member, including one learned from a join after this node started.
 		for _, peer := range service.Peers {
-			if cfg.Peers[peer] == "" {
-				return nil, fmt.Errorf("service %q names an unknown peer %q", name, peer)
+			if !nodeName.MatchString(peer) {
+				return nil, fmt.Errorf("service %q names an invalid peer %q", name, peer)
 			}
 		}
 		f.services[name] = service
 	}
 	for _, forward := range cfg.Forwards {
-		if cfg.Peers[forward.Peer] == "" || !nodeName.MatchString(forward.Service) || !loopback(forward.Listen) {
+		// The peer may be one this node learns from a join: the forward opens to it once it is known.
+		if !nodeName.MatchString(forward.Peer) || !nodeName.MatchString(forward.Service) || !loopback(forward.Listen) {
 			return nil, fmt.Errorf("invalid forward to %q", forward.Peer)
 		}
 		f.forwards = append(f.forwards, forward)
@@ -166,6 +168,10 @@ func (f *forwarder) accept(listener net.Listener, forward forwardConfig) {
 // local connection.
 func (f *forwarder) carry(local net.Conn, forward forwardConfig) {
 	peer := f.m.events.peer(forward.Peer)
+	if peer == nil {
+		local.Close() // not a member this node knows yet
+		return
+	}
 	var remote *tls.Conn
 	for _, route := range peer.order() {
 		options := peer.tlsConfig.Clone()
