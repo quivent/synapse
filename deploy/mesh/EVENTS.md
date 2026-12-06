@@ -51,6 +51,10 @@ Crew daemons talk to each other directly (`crew.event-system/1`), and the mesh c
 
 The log holder adds `"log_file": "crew-log.jsonl"`. The registry lists the kinds registered in Weave's catalog (`python3 tools/crew/mesh_transport.py registry` in Weave); the mesh refuses any other kind, and any frame over the registry's size. The mesh vouches only for servers: a frame's sender server must be the node that carried it, and its recipient server the node it reached. Crew, session and account remain Weave's to check. Each daemon binds one socket per endpoint it serves in the `daemons` directory, named by the first 32 hex digits of SHA-256 over crew, session and account separated by NUL (Weave's `inbox_path`). A socket that exists is a daemon that is present; no registry is kept. An endpoint with no socket answers `no_crew_daemon`: the event certainly did not arrive and stays pending until its daemon appears. Keep the directory path short: Unix socket paths are limited to about 100 bytes.
 
+## Roles, not hosts
+
+A daemon reaches another machine's service by the role that machine holds, through the mesh, never by host name or address. The role is the mesh name (`edge-node-arm` is the Miami server's role, held by Felix since 2026-12-06); when the role moves, the new holder joins under that name and announces its address, and nothing on the callers changes. The first such service is the crew register (`crew-register`, FMVision `tools/crew/crew_register_service.py`): a publisher follower holds its stream and is sent the roster and its grant on every change. A daemon that cannot do its job writes that state the moment it changes, where the operator's app shows it.
+
 ## Forwarding
 
 A daemon can reach a peer's service over the mesh instead of a public edge. The serving node declares what it offers, as loopback addresses only; the using node declares a loopback port that leads to it:
