@@ -2,6 +2,8 @@ package main
 
 import (
 	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,9 +14,11 @@ import (
 	"time"
 )
 
-// Crew events travel directly between daemons (crew.event-system/1). The sending daemon hands its frame to its
-// mesh node, which carries it to the recipient's node; that node hands it to its local crew daemon, whose accept()
-// is the receipt and returns on the same link. A copy of every frame goes to the declared log holder (crew.log),
+// Crew events travel directly between daemons (crew.event-system/1). A node runs one or more crew daemons, each
+// serving one or more exact endpoints (crew, session, account). The sending daemon hands its frame to its mesh
+// node, which carries it to the recipient's node; that node hands it to the daemon serving the recipient endpoint,
+// whose accept() is the receipt and returns on the same link. A daemon is present when its endpoint socket exists
+// in the node's daemon directory, named by endpointKey: no registry, and no socket means certainly not delivered. A copy of every frame goes to the declared log holder (crew.log),
 // committed once per event ID and acknowledged separately, so delivery never waits on logging. Weave owns event
 // state: each call is one attempt on one route, and the outbox decides what happens next.
 //
@@ -23,7 +27,7 @@ import (
 // is the node it reached. Crew, session and account remain Weave's to check.
 
 type crewConfig struct {
-	Daemon    string `json:"daemon,omitempty"`     // Unix socket of this node's crew daemon
+	Daemons   string `json:"daemons,omitempty"`    // directory of this node's crew daemon sockets, one per endpoint
 	Registry  string `json:"registry"`             // registered event kinds, generated from Weave's catalog
 	LogHolder string `json:"log_holder,omitempty"` // the node that holds the log
 	LogFile   string `json:"log_file,omitempty"`   // on the log holder, relative to the config directory
@@ -36,7 +40,7 @@ type crewRegistry struct {
 
 type crew struct {
 	node      string
-	daemon    string
+	daemons   string
 	kinds     map[string]bool
 	maxBytes  int
 	logHolder string
@@ -53,8 +57,18 @@ type crewFrame struct {
 		Server string `json:"server"`
 	} `json:"sender"`
 	Recipient struct {
-		Server string `json:"server"`
+		Crew    string `json:"crew"`
+		Session string `json:"session"`
+		Account string `json:"account"`
+		Server  string `json:"server"`
 	} `json:"recipient"`
+}
+
+// endpointKey names an endpoint's socket: the first 32 hex digits of SHA-256 over crew, session and account
+// separated by NUL. Weave's mesh_transport.inbox_path computes the same name.
+func endpointKey(crew, session, account string) string {
+	sum := sha256.Sum256([]byte(crew + "\x00" + session + "\x00" + account))
+	return hex.EncodeToString(sum[:])[:32]
 }
 
 func newCrew(dir string, cfg config) (*crew, error) {
@@ -70,7 +84,7 @@ func newCrew(dir string, cfg config) (*crew, error) {
 		registry.MaxFrameBytes < 256 || registry.MaxFrameBytes > eventFrameLimit-512 {
 		return nil, fmt.Errorf("crew registry must list kinds and a frame size up to %d bytes", eventFrameLimit-512)
 	}
-	c := &crew{node: cfg.ID, daemon: cfg.Crew.Daemon, kinds: map[string]bool{}, maxBytes: registry.MaxFrameBytes,
+	c := &crew{node: cfg.ID, daemons: cfg.Crew.Daemons, kinds: map[string]bool{}, maxBytes: registry.MaxFrameBytes,
 		logHolder: cfg.Crew.LogHolder, logged: map[string]bool{}}
 	for _, kind := range registry.Kinds {
 		c.kinds[kind] = true
@@ -131,12 +145,13 @@ func (c *crew) check(raw json.RawMessage, from string) (crewFrame, error) {
 	return frame, nil
 }
 
-// deliver hands a frame to this node's crew daemon and returns its answer.
-func (c *crew) deliver(from string, raw json.RawMessage) (json.RawMessage, error) {
-	if c.daemon == "" {
+// deliver hands a frame to the daemon serving its recipient endpoint and returns that daemon's answer.
+func (c *crew) deliver(from string, frame crewFrame, raw json.RawMessage) (json.RawMessage, error) {
+	if c.daemons == "" || frame.Recipient.Crew == "" || frame.Recipient.Session == "" || frame.Recipient.Account == "" {
 		return nil, errors.New("no_crew_daemon")
 	}
-	conn, err := net.Dial("unix", c.daemon)
+	path := filepath.Join(c.daemons, endpointKey(frame.Recipient.Crew, frame.Recipient.Session, frame.Recipient.Account)+".sock")
+	conn, err := net.Dial("unix", path)
 	if err != nil {
 		return nil, errors.New("no_crew_daemon")
 	}
@@ -206,7 +221,7 @@ func (c *crew) handle(from string, request eventRequest) eventResult {
 		result.Disposition, result.Repeat = "committed", duplicate
 		return result
 	}
-	answer, err := c.deliver(from, request.Frame)
+	answer, err := c.deliver(from, frame, request.Frame)
 	if err != nil {
 		result.Disposition = err.Error()
 		return result

@@ -47,11 +47,16 @@ func (d *fakeDaemon) serve(t *testing.T, path string) {
 }
 
 func crewFrameJSON(id, kind, from, to string) json.RawMessage {
-	return json.RawMessage(fmt.Sprintf(`{"schema":"weave.event/1","id":%q,"kind":%q,"sender":{"crew":"a","session":"s","account":"x","server":%q},"recipient":{"crew":"b","session":"t","account":"x","server":%q},"source":"tracker/1","parent":null,"body":{},"replyAllowed":false}`, id, kind, from, to))
+	return crewFrameTo(id, kind, from, to, "b1")
 }
 
-// crewMesh starts alpha and bravo with crew daemons (bravo's only when withDaemon) and charlie holding the log.
-func crewMesh(t *testing.T, withDaemon bool) (map[string]*node, *fakeDaemon, string) {
+func crewFrameTo(id, kind, from, to, crewID string) json.RawMessage {
+	return json.RawMessage(fmt.Sprintf(`{"schema":"weave.event/1","id":%q,"kind":%q,"sender":{"crew":"a","session":"s","account":"x","server":%q},"recipient":{"crew":%q,"session":"t","account":"x","server":%q},"source":"tracker/1","parent":null,"body":{},"replyAllowed":false}`, id, kind, from, crewID, to))
+}
+
+// crewMesh starts alpha and bravo with crew daemon directories and charlie holding the log. Bravo runs two crew
+// daemons, one per endpoint (b1 and b2), when withDaemon; each records what reached it.
+func crewMesh(t *testing.T, withDaemon bool) (map[string]*node, map[string]*fakeDaemon, string) {
 	t.Helper()
 	names := []string{"alpha", "bravo", "charlie"}
 	trust, certificates, err := previewLabCertificates(names...)
@@ -60,7 +65,7 @@ func crewMesh(t *testing.T, withDaemon bool) (map[string]*node, *fakeDaemon, str
 	}
 	dir := t.TempDir()
 	// Unix socket paths must stay short.
-	sockets, err := os.MkdirTemp("", "crew")
+	sockets, err := os.MkdirTemp("/tmp", "crew")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -72,7 +77,7 @@ func crewMesh(t *testing.T, withDaemon bool) (map[string]*node, *fakeDaemon, str
 		listeners[name] = listen(t, certificates[i], trust, "127.0.0.1:0")
 		addresses[name] = listeners[name].Addr().String()
 	}
-	daemon := &fakeDaemon{}
+	daemons := map[string]*fakeDaemon{"b1": {}, "b2": {}}
 	nodes := map[string]*node{}
 	for i, name := range names {
 		cfg := config{ID: name, Peers: map[string]string{}, Crew: &crewConfig{Registry: registry, LogHolder: "charlie"}}
@@ -83,9 +88,14 @@ func crewMesh(t *testing.T, withDaemon bool) (map[string]*node, *fakeDaemon, str
 		}
 		if name == "charlie" {
 			cfg.Crew.LogFile = "crew-log.jsonl"
-		} else if name == "alpha" || withDaemon {
-			cfg.Crew.Daemon = filepath.Join(sockets, name+".sock")
-			daemon.serve(t, cfg.Crew.Daemon)
+		} else {
+			cfg.Crew.Daemons = filepath.Join(sockets, name)
+			os.Mkdir(cfg.Crew.Daemons, 0700)
+			if name == "bravo" && withDaemon {
+				for crewID, daemon := range daemons {
+					daemon.serve(t, filepath.Join(cfg.Crew.Daemons, endpointKey(crewID, "t", "x")+".sock"))
+				}
+			}
 		}
 		os.Mkdir(filepath.Join(dir, name), 0700)
 		nodes[name] = startNode(t, filepath.Join(dir, name), cfg, certificates[i], trust, listeners[name])
@@ -95,11 +105,11 @@ func crewMesh(t *testing.T, withDaemon bool) (map[string]*node, *fakeDaemon, str
 			n.stop()
 		}
 	})
-	return nodes, daemon, filepath.Join(dir, "charlie", "crew-log.jsonl")
+	return nodes, daemons, filepath.Join(dir, "charlie", "crew-log.jsonl")
 }
 
 func TestCrewEventGoesDirectlyToTheRecipientsDaemon(t *testing.T) {
-	nodes, daemon, _ := crewMesh(t, true)
+	nodes, daemons, _ := crewMesh(t, true)
 	reply := nodes["alpha"].m.events.submitCrew(submitEvent{eventRequest: eventRequest{Kind: "crew.event",
 		Frame: crewFrameJSON("e1", "help", "alpha", "bravo")}})
 	if reply.Result == nil || reply.Result.Disposition != "delivered" || string(reply.Result.Answer) != `{"accepted":true}` {
@@ -108,10 +118,28 @@ func TestCrewEventGoesDirectlyToTheRecipientsDaemon(t *testing.T) {
 	if reply.Result.ResidenceUS <= 0 || reply.WireUS+reply.Result.ResidenceUS != reply.RequestUS {
 		t.Fatalf("stamps do not add up: %+v", reply)
 	}
-	daemon.mu.Lock()
-	defer daemon.mu.Unlock()
-	if len(daemon.from) != 1 || daemon.from[0] != "alpha" {
-		t.Fatalf("the daemon should be told alpha carried it: %v", daemon.from)
+	// A second endpoint on the same node has its own daemon; each frame reaches only its recipient's.
+	if reply := nodes["alpha"].m.events.submitCrew(submitEvent{eventRequest: eventRequest{Kind: "crew.event",
+		Frame: crewFrameTo("e2", "help", "alpha", "bravo", "b2")}}); reply.Result == nil || reply.Result.Disposition != "delivered" {
+		t.Fatalf("the second endpoint: %+v", reply)
+	}
+	for crewID, want := range map[string]int{"b1": 1, "b2": 1} {
+		daemon := daemons[crewID]
+		daemon.mu.Lock()
+		got := daemon.from
+		daemon.mu.Unlock()
+		if len(got) != want || got[0] != "alpha" {
+			t.Fatalf("daemon %s should have one frame, carried by alpha: %v", crewID, got)
+		}
+	}
+}
+
+func TestAnEndpointWithoutItsDaemonIsCertainNotDelivered(t *testing.T) {
+	nodes, _, _ := crewMesh(t, true)
+	reply := nodes["alpha"].m.events.submitCrew(submitEvent{eventRequest: eventRequest{Kind: "crew.event",
+		Frame: crewFrameTo("e3", "help", "alpha", "bravo", "b3")}})
+	if reply.Result == nil || reply.Result.Disposition != "no_crew_daemon" {
+		t.Fatalf("unexpected reply %+v", reply)
 	}
 }
 

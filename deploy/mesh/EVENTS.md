@@ -29,13 +29,13 @@ The receiver verifies the content and stores the correlated action result under 
 
 ## Crew events, direct
 
-Crew daemons talk to each other directly (`crew.event-system/1`), and the mesh carries them. A crew daemon hands a Weave frame to its local mesh node through the control socket; the mesh carries it to the node named by the frame's recipient server, which hands it to that node's crew daemon over a Unix socket. The daemon's `accept()` is the receipt and returns on the same link. Each call is one attempt on one route (`"route": "primary"` or `"alternate"`); Weave's outbox owns what happens next. A copy of every frame a daemon sends goes to the declared log holder (`crew.log`), which appends it once per event ID with fsync and acknowledges the commit. Delivery never waits on logging.
+Crew daemons talk to each other directly (`crew.event-system/1`), and the mesh carries them. A node runs one or more crew daemons, each serving one or more exact endpoints (crew, session, account). A crew daemon hands a Weave frame to its local mesh node through the control socket; the mesh carries it to the node named by the frame's recipient server, which hands it to the daemon serving the recipient endpoint over that endpoint's Unix socket. The daemon's `accept()` is the receipt and returns on the same link. Each call is one attempt on one route (`"route": "primary"` or `"alternate"`); Weave's outbox owns what happens next. A copy of every frame a daemon sends goes to the declared log holder (`crew.log`), which appends it once per event ID with fsync and acknowledges the commit. Delivery never waits on logging.
 
 ```json
-"crew": {"daemon": "/var/lib/crew/mesh-inbox.sock", "registry": "/etc/relay-mesh/crew-registry.json", "log_holder": "<node>"}
+"crew": {"daemons": "/var/lib/crew/mesh", "registry": "/etc/relay-mesh/crew-registry.json", "log_holder": "<node>"}
 ```
 
-The log holder adds `"log_file": "crew-log.jsonl"`. The registry lists the kinds registered in Weave's catalog (`python3 tools/crew/mesh_transport.py registry` in Weave); the mesh refuses any other kind, and any frame over the registry's size. The mesh vouches only for servers: a frame's sender server must be the node that carried it, and its recipient server the node it reached. Crew, session and account remain Weave's to check. A node with no crew daemon answers `no_crew_daemon`: the event certainly did not arrive and stays pending.
+The log holder adds `"log_file": "crew-log.jsonl"`. The registry lists the kinds registered in Weave's catalog (`python3 tools/crew/mesh_transport.py registry` in Weave); the mesh refuses any other kind, and any frame over the registry's size. The mesh vouches only for servers: a frame's sender server must be the node that carried it, and its recipient server the node it reached. Crew, session and account remain Weave's to check. Each daemon binds one socket per endpoint it serves in the `daemons` directory, named by the first 32 hex digits of SHA-256 over crew, session and account separated by NUL (Weave's `inbox_path`). A socket that exists is a daemon that is present; no registry is kept. An endpoint with no socket answers `no_crew_daemon`: the event certainly did not arrive and stays pending until its daemon appears. Keep the directory path short: Unix socket paths are limited to about 100 bytes.
 
 ## Forwarding
 
