@@ -1,0 +1,50 @@
+# Direct daemon events
+
+Build the mesh with Go 1.24 or later from the Relay checkout.
+
+```sh
+GO111MODULE=off go build -o /tmp/relay-mesh ./deploy/mesh
+GO111MODULE=off go test -race ./deploy/mesh
+```
+
+On the originating node, add `"events": {"send_to": ["worker"]}` to its mesh configuration. On the receiving node, add `"events": {"receive_from": ["origin"]}`. Use the exact certificate names already in the mesh peer maps. The event service uses the existing mutual TLS port and opens a separate persistent connection for events.
+
+Declare an alternate route for a destination with `"alternates": {"worker": "198.51.100.27:7443"}`: a second address that presents the same certificate name. With no alternate, a send whose outcome is unknown breaks the route.
+
+Place the artifact under the receiver’s configuration directory at `artifacts/<sha256>`. The directory is private to the daemon. The artifact must be a regular file no larger than 64 MiB. Run the command as the originating daemon’s user with a fresh event UUID.
+
+```sh
+/tmp/relay-mesh -config-dir /var/lib/relay-mesh -event-to worker -event-id "$event_id" -sha256 "$digest"
+```
+
+The receiver verifies the content and stores the correlated action result under `event-receipts/` before replying. A successful verification exits zero.
+
+## Rhythm, not timeouts
+
+The mesh declares one rhythm in every node’s configuration, like a chain’s slot: `"rhythm": {"slot_ms": 300, "missed_slots": 6}` (the defaults). Each node probes every peer once a slot. A peer that misses its declared slots is gone. The node that notices first closes that route’s event exchanges at once, and every later probe it sends carries the gone route to its other peers. `status.json` lists each gone route with the nodes that report it.
+
+Nothing else waits on a clock. A connect is one SYN where the kernel allows it (macOS one second; Linux’s minimum, one retransmission). A TLS handshake gets the declared window, the same rule a probe meets. An event exchange has no deadline: it ends when the reply arrives or the route is gone. Kernel keepalive is off; the rhythm is the only detector.
+
+## Unknown outcomes
+
+An exchange that ends without a reply after the event was sent is an unknown outcome. The sender records an `unknown-send` fault and sends the same event once over the alternate route. The receiver acts on an event ID once. A repeat gets the stored receipt with `"repeat": true`, and the receiver records a `repeat:artifact.verify` fault naming the sender. The sender records `repeat:artifact.result` naming the receiver and the route. A repeat should not happen, so these faults are what a routing check reads. The route that confirmed carries the next event.
+
+If no route confirms an event that was sent, the destination is broken. It refuses further events with `route_broken` until an operator restores it with evidence of the repair. Send the same event ID again afterwards; the receiver answers with its receipt if it already acted.
+
+```sh
+/tmp/relay-mesh -config-dir /var/lib/relay-mesh -route-restore worker -evidence "Reply path through the Miami switch repaired"
+```
+
+An event that never left (every route refused the connect) is certain, not broken: the command reports `peer_unavailable`.
+
+Faults are appended to `event-faults.jsonl` in the configuration directory. `status.json` carries their count and any broken destinations under `events`.
+
+## Stamps
+
+Each daemon stamps an event on the way in and out. The reply carries the receiver’s `residence_us`; the sender reports its own round trip as `request_us` and the difference as `wire_us`. `action_us` is the artifact check inside the residence. Receivers of the earlier version omit `residence_us`, and then `wire_us` is absent.
+
+Receivers still answer `artifact.result.read` lookups from senders of the earlier version. This version resends the event instead.
+
+## Exercise
+
+Run the isolated verification-to-preview exercise with `GO111MODULE=off go run ./deploy/mesh -preview-lab`. It uses a temporary CA, a primary and an alternate loopback route, and a fixed sample artifact. Add `-lab-recover` to close the primary route after the receiver commits, removing the receiver’s copy of the artifact at the same moment: the alternate route can only pass on the stored receipt. The Network page’s **Verification to preview** panel uses those same two paths.
