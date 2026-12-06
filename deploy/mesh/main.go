@@ -50,6 +50,8 @@ type link struct {
 	P95     int64  `json:"p95_us"`
 	P99     int64  `json:"p99_us"`
 	LastRun string `json:"last_run,omitempty"`
+	// When the link last came up or was found gone, in Unix seconds. Presence reads it as the time of that event.
+	Since float64 `json:"since,omitempty"`
 }
 
 type report struct {
@@ -58,11 +60,12 @@ type report struct {
 }
 
 type linkState struct {
-	up   bool
-	seen bool // found up or gone at least once; a route never used is neither
-	runs []int64
-	next int
-	last time.Time
+	up      bool
+	seen    bool // found up or gone at least once; a route never used is neither
+	changed time.Time
+	runs    []int64
+	next    int
+	last    time.Time
 }
 
 type mesh struct {
@@ -112,6 +115,9 @@ func (m *mesh) linked(peer string, up bool) {
 	s := m.links[peer]
 	changed := s.up != up || !s.seen
 	s.up, s.seen = up, true
+	if changed {
+		s.changed = time.Now()
+	}
 	if !up {
 		delete(m.observed, peer)
 	}
@@ -186,6 +192,9 @@ func (m *mesh) local() report {
 	r := report{ID: m.cfg.ID, Links: make([]link, 0, len(m.links))}
 	for name, s := range m.links {
 		l := link{To: name, Connected: s.up, Samples: len(s.runs)}
+		if !s.changed.IsZero() {
+			l.Since = float64(s.changed.UnixMicro()) / 1e6
+		}
 		if len(s.runs) > 0 {
 			ordered := append([]int64(nil), s.runs...)
 			sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
@@ -277,14 +286,15 @@ func (m *mesh) snapshot(path string) error {
 	sort.Slice(reports, func(i, j int) bool { return reports[i].ID < reports[j].ID })
 	status := m.events.status()
 	value := struct {
-		At int64 `json:"at_ms"`
+		ID string `json:"id"`
+		At int64  `json:"at_ms"`
 		// The daemon that wrote this. A reader learns it has exited from the kernel, not from the file's age.
 		PID     int                 `json:"pid"`
 		Start   string              `json:"start,omitempty"`
 		Reports []report            `json:"reports"`
 		Gone    map[string][]string `json:"gone,omitempty"`
 		Events  eventStatus         `json:"events"`
-	}{time.Now().UnixMilli(), os.Getpid(), processStart(), reports, gone, status}
+	}{m.cfg.ID, time.Now().UnixMilli(), os.Getpid(), processStart(), reports, gone, status}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err

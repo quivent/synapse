@@ -388,8 +388,14 @@ func TestRouteGoneIsBroadcastAndAReturnIsAnEvent(t *testing.T) {
 	if err := tm.nodes["alpha"].m.snapshot(path); err != nil {
 		t.Fatal(err)
 	}
-	if data, _ := os.ReadFile(path); !strings.Contains(string(data), `"gone":{"bravo":["alpha","charlie"]}`) {
+	data, _ := os.ReadFile(path)
+	if !strings.Contains(string(data), `"gone":{"bravo":["alpha","charlie"]}`) || !strings.Contains(string(data), `"id":"alpha"`) {
 		t.Fatalf("status %s lacks the shared view", data)
+	}
+	for _, l := range tm.nodes["alpha"].m.local().Links {
+		if l.To == "bravo" && (l.Connected || l.Since <= 0) {
+			t.Fatalf("bravo's link should be gone with the time it went: %+v", l)
+		}
 	}
 
 	// Bravo starts again. Its connecting to the others is the event that brings the route back; nobody polled for it.

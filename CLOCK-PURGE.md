@@ -42,7 +42,7 @@ The **K** column marks the items this retires outright. **Intent** is why the cl
 
 | ID | Where | Clock | Intent | Proposal | K | Status |
 | --- | --- | --- | --- | --- | --- | --- |
-| A1 | `vision/server/fleet.mjs:98-111` | Server presence expires 30 s after the last heartbeat; grace periods for new enrollments | Show which servers are online and drop one that stops reporting; the grace lets a new enrollment appear before its first heartbeat | Presence is the held connection; leaving is its close or a `route.gone` | ✓ | Approved |
+| A1 | `vision/server/fleet.mjs:98-111` | Server presence expires 30 s after the last heartbeat; grace periods for new enrollments | Show which servers are online and drop one that stops reporting; the grace lets a new enrollment appear before its first heartbeat | Presence is the held connection; leaving is its close or a `route.gone` | ✓ | Done in code, not deployed: presence reads Relay\'s mesh link (FMVision `9d72bf0882`); Vision trusts it; retirement checks refuse a bound server |
 | A2 | `deploy/crew_connector.py:376-398` | Relay heartbeat that must be acknowledged; 5 s read timeout used as a ping loop | Notice a dead link to Relay even while the connector is busy sending (its comment: outbound traffic must not mask a dead link) | The connection's close is the event; no ping | ✓ |  |
 | A3 | `deploy/vmfactory_hub.py:609` | WebSocket ping every 15 s | Notice a dead client, and keep idle connections alive through proxies and home routers that drop them | Remove; a send that fails finds the client gone | ✓ | Approved |
 | A4 | `Weave/tools/crew/communication_daemon.py:258` | WebSocket ping every 15 s | Notice a dead hub connection, and keep it alive through routers and proxies | Remove; same | ✓ | Approved |
