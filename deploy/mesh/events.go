@@ -223,6 +223,24 @@ func newEventService(dir string, cfg config, client *tls.Config) (*eventService,
 	return service, nil
 }
 
+// controlDirectory is privateDirectory, or with shared its group may enter it as well.
+func controlDirectory(path string, shared bool) error {
+	if !shared {
+		return privateDirectory(path)
+	}
+	if err := os.Mkdir(path, 0750); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	if err := os.Chmod(path, 0750); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() {
+		return fmt.Errorf("event control path is not a directory: %s", path)
+	}
+	return nil
+}
+
 func privateDirectory(path string) error {
 	if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
@@ -325,8 +343,10 @@ func (service *eventService) start() error {
 	if len(service.sendTo) == 0 && service.crew == nil {
 		return nil
 	}
-	// Place the control socket in a private directory before it becomes reachable.
-	if err := privateDirectory(filepath.Dir(service.socketPath)); err != nil {
+	// Place the control socket in a private directory before it becomes reachable. With crew events the node's crew
+	// daemons run as their own users, so the mesh's group may reach it too; nobody else may.
+	shared := service.crew != nil
+	if err := controlDirectory(filepath.Dir(service.socketPath), shared); err != nil {
 		return err
 	}
 	if info, err := os.Lstat(service.socketPath); err == nil {
@@ -354,6 +374,12 @@ func (service *eventService) start() error {
 	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: service.socketPath, Net: "unix"})
 	if err != nil {
 		return err
+	}
+	if shared {
+		if err := os.Chmod(service.socketPath, 0660); err != nil {
+			listener.Close()
+			return err
+		}
 	}
 	service.listener = listener
 	go service.acceptLocal(listener)
