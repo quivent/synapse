@@ -51,6 +51,16 @@ An event that never left (every route refused the connect) is certain, not broke
 
 Faults are appended to `event-faults.jsonl` in the configuration directory. `status.json` carries their count and any broken destinations under `events`.
 
+## Stuck peers (protocol rule; not built)
+
+A peer that takes events and does not answer is stuck because it cannot carry its workload. That may not be its fault, and it does not make anyone patient. The protocol is:
+
+- Nothing waits on an event. A sender sends and keeps working; the receipt arrives later as its own event.
+- Time is event time, not a clock. A peer declares ahead how many events it can hold unanswered, and the event that exceeds it is the moment it is unhealthy.
+- An authority that knows A sent to B marks B unhealthy at once and swaps in B+, declared ahead in B’s route record. Senders keep addressing B; the routing does not change from where they stand. B’s unanswered events go to B+ under the same IDs, and a late answer from B is evidence only.
+
+Who the authority is, and how B+ shares B’s receipts, are Relay protocol decisions still to be made. Until then the mesh has none: an event to a stuck peer waits for its reply, and today the sender’s exchange blocks.
+
 ## Status
 
 `status.json` is written on events: a route found up or gone, a stamped run, a peer’s notice, a fault or a break. It names the daemon that wrote it with `pid` and, on Linux, the process `start` time. A reader learns that the daemon has exited from the kernel (a pidfd), not from the file’s age. A clean exit removes the file.
