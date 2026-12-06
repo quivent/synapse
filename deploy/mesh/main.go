@@ -39,6 +39,9 @@ type config struct {
 	Bind   string            `json:"bind"`
 	Peers  map[string]string `json:"peers"`
 	Events *eventConfig      `json:"events,omitempty"`
+	// Local services this node offers its peers, and local ports that lead to a peer's service (forward.go).
+	Services map[string]serviceConfig `json:"services,omitempty"`
+	Forwards []forwardConfig          `json:"forwards,omitempty"`
 }
 
 type link struct {
@@ -75,6 +78,7 @@ type mesh struct {
 	observed map[string]report          // each peer's own report, from its latest notice
 	heard    map[string]map[string]bool // peer -> routes it reports gone
 	events   *eventService
+	forward  *forwarder
 	// Status is published on events. A send here asks the writer for one snapshot.
 	changed    chan struct{}
 	handshakes chan struct{}
@@ -99,6 +103,9 @@ func newMesh(dir string, cfg config, client *tls.Config) (*mesh, error) {
 	events.meshEvents = meshEvents{changed: m.publish, linked: m.linked, ran: m.ran, noticed: m.noticed,
 		arrived: m.arrived, report: m.local}
 	m.events = events
+	if m.forward, err = newForwarder(m, cfg); err != nil {
+		return nil, err
+	}
 	return m, nil
 }
 
@@ -122,6 +129,9 @@ func (m *mesh) linked(peer string, up bool) {
 		delete(m.observed, peer)
 	}
 	m.mu.Unlock()
+	if !up {
+		m.forward.peerGone(peer)
+	}
 	if !changed {
 		return
 	}
@@ -240,8 +250,12 @@ func (m *mesh) serve(conn *tls.Conn) {
 	if _, allowed := m.cfg.Peers[from]; !allowed || cert.VerifyHostname(from) != nil {
 		return
 	}
-	if conn.ConnectionState().NegotiatedProtocol == eventALPN {
+	switch conn.ConnectionState().NegotiatedProtocol {
+	case eventALPN:
 		m.events.serve(conn, from)
+		return
+	case streamALPN:
+		m.forward.serve(conn, from)
 		return
 	}
 	scan := bufio.NewScanner(conn)
@@ -294,7 +308,8 @@ func (m *mesh) snapshot(path string) error {
 		Reports []report            `json:"reports"`
 		Gone    map[string][]string `json:"gone,omitempty"`
 		Events  eventStatus         `json:"events"`
-	}{m.cfg.ID, time.Now().UnixMilli(), os.Getpid(), processStart(), reports, gone, status}
+		Forward forwardStatus       `json:"forward"`
+	}{m.cfg.ID, time.Now().UnixMilli(), os.Getpid(), processStart(), reports, gone, status, m.forward.status()}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -367,13 +382,14 @@ func run(dir string) error {
 		return fmt.Errorf("invalid mesh CA")
 	}
 	server := &tls.Config{Certificates: []tls.Certificate{cert}, ClientCAs: ca, ClientAuth: tls.RequireAndVerifyClientCert,
-		MinVersion: tls.VersionTLS13, NextProtos: []string{eventALPN}}
+		MinVersion: tls.VersionTLS13, NextProtos: []string{eventALPN, streamALPN}}
 	client := &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: ca, MinVersion: tls.VersionTLS13}
 	m, err := newMesh(dir, cfg, client)
 	if err != nil {
 		return err
 	}
 	defer m.events.close()
+	defer m.forward.close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// No kernel keepalive: a route is found gone by the send that needs it.
@@ -384,6 +400,9 @@ func run(dir string) error {
 	listener := tls.NewListener(plain, server)
 	defer listener.Close()
 	if err := m.events.start(); err != nil {
+		return err
+	}
+	if err := m.forward.start(); err != nil {
 		return err
 	}
 	go func() {

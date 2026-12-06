@@ -27,6 +27,17 @@ Place the artifact under the receiver’s configuration directory at `artifacts/
 
 The receiver verifies the content and stores the correlated action result under `event-receipts/` before replying. A successful verification exits zero.
 
+## Forwarding
+
+A daemon can reach a peer's service over the mesh instead of a public edge. The serving node declares what it offers, as loopback addresses only; the using node declares a loopback port that leads to it:
+
+```json
+"services": {"hub": {"address": "127.0.0.1:18770", "peers": ["fable-miami"]}}
+"forwards": [{"listen": "127.0.0.1:18770", "peer": "edge-node-arm", "service": "hub"}]
+```
+
+Omit `peers` to offer a service to every mesh peer. The daemon on top connects to its local port as if the service were local. Each forwarded connection is its own TLS connection on the mesh port (protocol `relay-mesh-stream/1`), so the kernel's flow control and one-try rule apply to it. An end passes through as a half-close. When the mesh finds the peer gone, every stream with it closes at that moment, on both sides, and the daemon reconnects on the route's return. A node holds at most 64 forwarded connections, declared. `status.json` lists the services, the forwards and the open count under `forward`.
+
 ## Stamps
 
 A real event clocks itself. Each daemon stamps an event on the way in and out. The reply carries the receiver’s `residence_us`; the sender reports its own round trip as `request_us` and the difference as `wire_us`. `action_us` is the artifact check inside the residence. Each link in `status.json` keeps the wire times of its last 100 runs (`samples`, `p50_us`, `p95_us`, `p99_us`) and when the last one ran (`last_run`). A route nobody used has no figures.

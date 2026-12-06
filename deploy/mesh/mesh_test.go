@@ -62,7 +62,7 @@ func (n *node) stop() {
 func listen(t *testing.T, cert tls.Certificate, trust *x509.CertPool, address string) net.Listener {
 	t.Helper()
 	server := &tls.Config{Certificates: []tls.Certificate{cert}, ClientCAs: trust, ClientAuth: tls.RequireAndVerifyClientCert,
-		MinVersion: tls.VersionTLS13, NextProtos: []string{eventALPN}}
+		MinVersion: tls.VersionTLS13, NextProtos: []string{eventALPN, streamALPN}}
 	listener, err := tls.Listen("tcp", address, server)
 	if err != nil {
 		t.Fatal(err)

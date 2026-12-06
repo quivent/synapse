@@ -1,0 +1,306 @@
+package main
+
+import (
+	"bufio"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"sync"
+)
+
+// Forwarding carries a daemon's own connection over the mesh, so fleet daemons reach each other's services through
+// links we own instead of a public edge. A node declares the local services it offers its peers, and the local
+// ports that lead to a peer's service. Each forwarded connection is its own TLS connection on the mesh port, under
+// its own protocol name, so the kernel's flow control and one-try rule apply to it directly. When the mesh finds a
+// peer gone, every stream with that peer closes at that moment, on both sides: the daemon on top learns from the
+// event, and reconnects when the route is back.
+
+const (
+	streamALPN     = "relay-mesh-stream/1"
+	streamCapacity = 64 // open forwarded connections per node, declared
+)
+
+type serviceConfig struct {
+	Address string   `json:"address"`         // a loopback address on this node
+	Peers   []string `json:"peers,omitempty"` // empty: every mesh peer
+}
+
+type forwardConfig struct {
+	Listen  string `json:"listen"` // a loopback address on this node
+	Peer    string `json:"peer"`
+	Service string `json:"service"`
+}
+
+type forwarder struct {
+	m         *mesh
+	services  map[string]serviceConfig
+	forwards  []forwardConfig
+	slots     chan struct{}
+	mu        sync.Mutex
+	streams   map[string]map[net.Conn]struct{} // peer -> open connections, both ends
+	listeners []net.Listener
+	closed    bool
+}
+
+func loopback(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	return host == "localhost" || ip != nil && ip.IsLoopback()
+}
+
+func newForwarder(m *mesh, cfg config) (*forwarder, error) {
+	f := &forwarder{m: m, services: map[string]serviceConfig{}, slots: make(chan struct{}, streamCapacity),
+		streams: map[string]map[net.Conn]struct{}{}}
+	for name, service := range cfg.Services {
+		if !nodeName.MatchString(name) || !loopback(service.Address) {
+			return nil, fmt.Errorf("service %q must name a loopback address", name)
+		}
+		for _, peer := range service.Peers {
+			if cfg.Peers[peer] == "" {
+				return nil, fmt.Errorf("service %q names an unknown peer %q", name, peer)
+			}
+		}
+		f.services[name] = service
+	}
+	for _, forward := range cfg.Forwards {
+		if cfg.Peers[forward.Peer] == "" || !nodeName.MatchString(forward.Service) || !loopback(forward.Listen) {
+			return nil, fmt.Errorf("invalid forward to %q", forward.Peer)
+		}
+		f.forwards = append(f.forwards, forward)
+	}
+	return f, nil
+}
+
+func (f *forwarder) track(peer string, conns ...net.Conn) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return false
+	}
+	if f.streams[peer] == nil {
+		f.streams[peer] = map[net.Conn]struct{}{}
+	}
+	for _, conn := range conns {
+		f.streams[peer][conn] = struct{}{}
+	}
+	return true
+}
+
+func (f *forwarder) untrack(peer string, conns ...net.Conn) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, conn := range conns {
+		delete(f.streams[peer], conn)
+	}
+}
+
+// peerGone is the mesh finding a peer gone: every stream with it ends now.
+func (f *forwarder) peerGone(peer string) {
+	f.mu.Lock()
+	conns := f.streams[peer]
+	delete(f.streams, peer)
+	f.mu.Unlock()
+	for conn := range conns {
+		conn.Close()
+	}
+}
+
+func (f *forwarder) open() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	open := 0
+	for _, conns := range f.streams {
+		open += len(conns)
+	}
+	return open
+}
+
+func (f *forwarder) acquire() bool {
+	select {
+	case f.slots <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// start opens the local ports that lead to peers' services.
+func (f *forwarder) start() error {
+	for _, forward := range f.forwards {
+		listener, err := net.Listen("tcp", forward.Listen)
+		if err != nil {
+			return err
+		}
+		f.mu.Lock()
+		f.listeners = append(f.listeners, listener)
+		f.mu.Unlock()
+		go f.accept(listener, forward)
+	}
+	return nil
+}
+
+func (f *forwarder) accept(listener net.Listener, forward forwardConfig) {
+	for {
+		local, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		if !f.acquire() {
+			local.Close()
+			continue
+		}
+		go func() {
+			defer func() { <-f.slots }()
+			f.carry(local, forward)
+		}()
+	}
+}
+
+// carry opens one stream to the peer's service, on the current route and then the alternate, and splices it to the
+// local connection.
+func (f *forwarder) carry(local net.Conn, forward forwardConfig) {
+	peer := f.m.events.peers[forward.Peer]
+	var remote *tls.Conn
+	for _, route := range peer.order() {
+		options := peer.tlsConfig.Clone()
+		options.NextProtos = []string{streamALPN}
+		dialer := tls.Dialer{NetDialer: &net.Dialer{Control: oneShot, KeepAlive: -1}, Config: options}
+		conn, err := dialer.Dial("tcp", peer.routes[route])
+		if err != nil {
+			continue
+		}
+		if conn.(*tls.Conn).ConnectionState().NegotiatedProtocol != streamALPN {
+			conn.Close()
+			continue
+		}
+		remote = conn.(*tls.Conn)
+		break
+	}
+	if remote == nil {
+		local.Close()
+		peer.unreachable() // found just in time: no route to the peer
+		return
+	}
+	header, _ := json.Marshal(map[string]string{"service": forward.Service})
+	if _, err := remote.Write(append(header, '\n')); err != nil {
+		local.Close()
+		remote.Close()
+		return
+	}
+	if !f.track(forward.Peer, local, remote) {
+		local.Close()
+		remote.Close()
+		return
+	}
+	defer f.untrack(forward.Peer, local, remote)
+	splice(remote, remote, local)
+}
+
+// serve answers a peer's stream: it names a service this node offers to that peer, and is spliced to it.
+func (f *forwarder) serve(conn *tls.Conn, from string) {
+	if !f.acquire() {
+		return
+	}
+	defer func() { <-f.slots }()
+	reader := bufio.NewReaderSize(conn, 512)
+	line, err := reader.ReadSlice('\n')
+	if err != nil {
+		return
+	}
+	var header struct {
+		Service string `json:"service"`
+	}
+	if json.Unmarshal(line, &header) != nil {
+		return
+	}
+	service, ok := f.services[header.Service]
+	if !ok || len(service.Peers) > 0 && !contains(service.Peers, from) {
+		return
+	}
+	local, err := net.Dial("tcp", service.Address)
+	if err != nil {
+		return
+	}
+	if !f.track(from, conn, local) {
+		local.Close()
+		return
+	}
+	defer f.untrack(from, conn, local)
+	splice(reader, conn, local)
+}
+
+func contains(list []string, value string) bool {
+	for _, item := range list {
+		if item == value {
+			return true
+		}
+	}
+	return false
+}
+
+type halfCloser interface{ CloseWrite() error }
+
+// splice copies both ways. An end passes on as a half-close, so a request can finish while its reply still flows;
+// a failure in either direction ends both.
+func splice(aReader io.Reader, a, b net.Conn) {
+	var once sync.Once
+	end := func() {
+		once.Do(func() {
+			a.Close()
+			b.Close()
+		})
+	}
+	var wait sync.WaitGroup
+	pipe := func(dst net.Conn, src io.Reader) {
+		defer wait.Done()
+		if _, err := io.Copy(dst, src); err != nil && !errors.Is(err, net.ErrClosed) {
+			end()
+			return
+		}
+		if closer, ok := dst.(halfCloser); ok {
+			if closer.CloseWrite() == nil {
+				return
+			}
+		}
+		end()
+	}
+	wait.Add(2)
+	go pipe(b, aReader)
+	go pipe(a, b)
+	wait.Wait()
+	end()
+}
+
+func (f *forwarder) close() {
+	f.mu.Lock()
+	f.closed = true
+	listeners := f.listeners
+	streams := f.streams
+	f.streams = map[string]map[net.Conn]struct{}{}
+	f.mu.Unlock()
+	for _, listener := range listeners {
+		listener.Close()
+	}
+	for _, conns := range streams {
+		for conn := range conns {
+			conn.Close()
+		}
+	}
+}
+
+type forwardStatus struct {
+	Services map[string]serviceConfig `json:"services,omitempty"`
+	Forwards []forwardConfig          `json:"forwards,omitempty"`
+	Open     int                      `json:"open"`
+	Capacity int                      `json:"capacity"`
+}
+
+func (f *forwarder) status() forwardStatus {
+	return forwardStatus{Services: f.services, Forwards: f.forwards, Open: f.open(), Capacity: streamCapacity}
+}
