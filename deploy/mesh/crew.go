@@ -262,7 +262,7 @@ func (service *eventService) submitCrew(request submitEvent) submitResult {
 		}
 		return submitResult{Result: &eventResult{Kind: "crew.result", ID: request.ID, Disposition: "delivered", Answer: answer}, Route: "local"}
 	}
-	peer := service.peers[to]
+	peer := service.peer(to)
 	if peer == nil {
 		return submitResult{Error: "unknown_recipient_node"}
 	}

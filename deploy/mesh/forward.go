@@ -165,7 +165,7 @@ func (f *forwarder) accept(listener net.Listener, forward forwardConfig) {
 // carry opens one stream to the peer's service, on the current route and then the alternate, and splices it to the
 // local connection.
 func (f *forwarder) carry(local net.Conn, forward forwardConfig) {
-	peer := f.m.events.peers[forward.Peer]
+	peer := f.m.events.peer(forward.Peer)
 	var remote *tls.Conn
 	for _, route := range peer.order() {
 		options := peer.tlsConfig.Clone()

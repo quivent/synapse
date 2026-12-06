@@ -33,7 +33,9 @@ func startNode(t *testing.T, dir string, cfg config, cert tls.Certificate, trust
 		t.Fatal(err)
 	}
 	n := &node{m: m, listener: listener}
-	n.accept(listener)
+	if listener != nil {
+		n.accept(listener)
+	}
 	return n
 }
 
@@ -54,7 +56,9 @@ func (n *node) accept(listener net.Listener) {
 
 // stop is the daemon exiting: its listener and every connection close.
 func (n *node) stop() {
-	n.listener.Close()
+	if n.listener != nil {
+		n.listener.Close()
+	}
 	n.m.events.close()
 	n.serving.Wait()
 }
@@ -62,7 +66,7 @@ func (n *node) stop() {
 func listen(t *testing.T, cert tls.Certificate, trust *x509.CertPool, address string) net.Listener {
 	t.Helper()
 	server := &tls.Config{Certificates: []tls.Certificate{cert}, ClientCAs: trust, ClientAuth: tls.RequireAndVerifyClientCert,
-		MinVersion: tls.VersionTLS13, NextProtos: []string{eventALPN, streamALPN}}
+		MinVersion: tls.VersionTLS13, NextProtos: []string{eventALPN, streamALPN, reverseALPN}}
 	listener, err := tls.Listen("tcp", address, server)
 	if err != nil {
 		t.Fatal(err)
@@ -77,7 +81,7 @@ type pair struct {
 	listeners        []net.Listener
 }
 
-func (p *pair) peer() *eventPeer { return p.sender.peers[testRecipient] }
+func (p *pair) peer() *eventPeer { return p.sender.peer(testRecipient) }
 
 // newPair starts a receiver reachable on one route, or two with alternate, and a sender that knows those routes.
 func newPair(t *testing.T, alternate bool) *pair {
@@ -179,9 +183,9 @@ func TestARealEventClocksItself(t *testing.T) {
 	if reply.Result.ResidenceUS <= 0 || reply.WireUS < 0 || reply.WireUS+reply.Result.ResidenceUS != reply.RequestUS {
 		t.Fatalf("stamps do not add up: %+v", reply)
 	}
-	// The run is the route's timing: no probe measured it.
+	// Real runs are the route's timing: no probe measured it. The link's announcement is one such run.
 	links := p.senderMesh.local().Links
-	if len(links) != 1 || !links[0].Connected || links[0].Samples != 1 || links[0].P50 != reply.WireUS || links[0].LastRun == "" {
+	if len(links) != 1 || !links[0].Connected || links[0].Samples < 1 || links[0].Samples > 2 || links[0].LastRun == "" {
 		t.Fatalf("the run did not time the route: %+v", links)
 	}
 }
@@ -435,7 +439,7 @@ func TestNothingMovesWithoutAnEvent(t *testing.T) {
 func TestActionsNeedTheAllowlistNoticesDoNot(t *testing.T) {
 	tm := newTestMesh(t, "alpha", "bravo")
 	eventually(t, "bound", tm.allUp)
-	reply := tm.nodes["alpha"].m.events.peers["bravo"].request(eventRequest{Kind: "artifact.verify", ID: newID(),
+	reply := tm.nodes["alpha"].m.events.peer("bravo").request(eventRequest{Kind: "artifact.verify", ID: newID(),
 		Digest: strings.Repeat("0", 64)})
 	if reply.Result == nil || reply.Result.Disposition != "not_allowed" {
 		t.Fatalf("bravo acted for a peer it does not receive from: %+v", reply)

@@ -11,7 +11,21 @@ The mesh is daemons bound to sockets, sending events. It never polls and never w
 
 ## Binding
 
-Each daemon connects to every peer in its `peers` map once, when it starts, and holds the connection. A peer that is not running yet connects to us when it starts, and that connection is the event that makes us connect back. One reader per connection hears every reply, and the connection closing, the moment it happens. All peers exchange notices; actions need the allowlists below.
+Each daemon connects to every peer in its `peers` map, and every member it learns (see Joining), once, and holds the connection. A peer that is not running yet connects to us when it starts, and that connection is the event that makes us connect back. One reader per connection hears every reply, and the connection closing, the moment it happens. All peers exchange notices; actions need the allowlists below.
+
+## Joining
+
+A node joins the mesh with a certificate and one member's address. Nothing is edited on any other node: the join is an event, and the members learn the node from it.
+
+1. **Name.** The node's name is its mesh identity: lower case, digits and hyphens (`fable-miami`, `mac`). Crew frames name the node they run on by this name.
+2. **Key and certificate.** On the new node, `relay-mesh -config-dir DIR -csr NAME` creates `key.pem` there and prints a certificate request. The key never leaves the node. The mesh certificate authority signs the request for NAME; today that is the operator's Mac (`~/.local/share/relay-mesh/ca.key`), and the role belongs to the Authority cohort when it exists. Put the signed `cert.pem` and the mesh `ca.pem` in DIR beside the key. A certificate the mesh authority signed is the admission: a member accepts any node it names.
+3. **Configuration.** `config.json` in DIR names the node (`id`), where it listens (`bind`), where members reach it if that differs (`advertise`, for example a public address in front of a private bind), and at least one member it can reach (`peers`). A node that cannot be reached, behind a router, sets `"connect_out": true` and no `bind`.
+4. **Start.** The node connects to the members it knows. On each link that comes up it announces itself once: a `route.notice` with `"state": "joined"`, its name and its advertised address (empty for a connect-out node).
+5. **The join spreads.** A member that hears a join learns the node, keeps it in `learned.json` in its configuration directory, and passes the join to every other member. Passing on stops where nothing changed, so each member hears it once. A member that learns an address connects to it.
+6. **Introductions.** The member the node announced itself to tells it where every other member is reached, as joins of their own. The node connects to each, and the mesh is whole.
+7. **Connecting out only.** Members never dial a node with no address. The node opens a second connection to each member (`relay-mesh-reverse/1`) on which the roles turn: the member sends and the node answers. When that connection closes the node redials once; if the member is gone, the next event saying it is up (its link back, or a notice from another member) brings the connection back.
+
+The operator's `peers` map still wins over anything learned: a configured address is the one dialed. Leaving is not built yet; a node that stops is a route found gone, and stays learned.
 
 ## Events and allowlists
 

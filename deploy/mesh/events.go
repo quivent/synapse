@@ -57,9 +57,11 @@ type eventConfig struct {
 // A notice is one daemon telling another what it found: its route to a peer is gone, or up again. It carries the
 // sender's own link report.
 type notice struct {
-	State  string  `json:"state"`
+	State  string  `json:"state"` // gone, up, or joined
 	Route  string  `json:"route"`
 	Report *report `json:"report,omitempty"`
+	// joined: where members reach the node; empty when it connects out only and is reached on its own connections.
+	Address string `json:"address,omitempty"`
 }
 
 type eventRequest struct {
@@ -84,7 +86,7 @@ func (event eventRequest) valid() bool {
 		return len(event.Frame) > 0 && event.Digest == "" && event.Notice == nil
 	case "route.notice":
 		n := event.Notice
-		return n != nil && (n.State == "gone" || n.State == "up") && nodeName.MatchString(n.Route) && event.Digest == ""
+		return n != nil && (n.State == "gone" || n.State == "up" || n.State == "joined") && nodeName.MatchString(n.Route) && event.Digest == ""
 	}
 	return false
 }
@@ -138,6 +140,7 @@ type meshEvents struct {
 	linked  func(peer string, up bool)                            // this node's route to a peer came up, or was found gone
 	ran     func(peer string, roundTrip, residence time.Duration) // a stamped exchange completed
 	noticed func(from string, n notice)                           // a peer told us what it found
+	joined  func(from string, n notice)                           // a node joined the mesh
 	arrived func(from string)                                     // a peer connected to us
 	report  func() report                                         // this node's links, for notices
 }
@@ -149,7 +152,9 @@ type eventService struct {
 	listener    *net.UnixListener
 	receive     map[string]bool // may ask this node to act
 	sendTo      map[string]bool // this node may ask them to act
-	peers       map[string]*eventPeer
+	peersMu     sync.RWMutex
+	peers       map[string]*eventPeer // grows when a node joins
+	client      *tls.Config
 	artifacts   *os.Root
 	receipts    string
 	eventLocks  [64]sync.Mutex
@@ -171,13 +176,10 @@ func newEventService(dir string, cfg config, client *tls.Config) (*eventService,
 		id: cfg.ID, socketPath: filepath.Join(dir, "event-control", "events.sock"),
 		receive: map[string]bool{}, sendTo: map[string]bool{}, peers: map[string]*eventPeer{},
 		inbound: map[string]net.Conn{}, localSlots: make(chan struct{}, 32), remoteSlots: make(chan struct{}, 32),
-		faultPath: filepath.Join(dir, "event-faults.jsonl"),
+		faultPath: filepath.Join(dir, "event-faults.jsonl"), client: client,
 	}
 	for to, address := range cfg.Peers {
-		options := client.Clone()
-		options.ServerName = to
-		options.NextProtos = []string{eventALPN}
-		service.peers[to] = newEventPeer(service, to, address, options)
+		service.addPeer(to, address)
 	}
 	events := cfg.Events
 	if events == nil {
@@ -241,6 +243,43 @@ func controlDirectory(path string, shared bool) error {
 	return nil
 }
 
+// peer returns the peer named to, or nil.
+func (service *eventService) peer(to string) *eventPeer {
+	service.peersMu.RLock()
+	defer service.peersMu.RUnlock()
+	return service.peers[to]
+}
+
+// peerList is the peers at this moment.
+func (service *eventService) peerList() map[string]*eventPeer {
+	service.peersMu.RLock()
+	defer service.peersMu.RUnlock()
+	list := make(map[string]*eventPeer, len(service.peers))
+	for name, peer := range service.peers {
+		list[name] = peer
+	}
+	return list
+}
+
+// addPeer adds a peer, or updates where it is reached. An empty address is a peer that connects out only: this node
+// never dials it, and reaches it on the connection it opens to us (reverseALPN).
+func (service *eventService) addPeer(to, address string) (peer *eventPeer, added bool) {
+	service.peersMu.Lock()
+	defer service.peersMu.Unlock()
+	if peer = service.peers[to]; peer != nil {
+		peer.mu.Lock()
+		peer.routes[0] = address
+		peer.mu.Unlock()
+		return peer, false
+	}
+	options := service.client.Clone()
+	options.ServerName = to
+	options.NextProtos = []string{eventALPN}
+	peer = newEventPeer(service, to, address, options)
+	service.peers[to] = peer
+	return peer, true
+}
+
 func privateDirectory(path string) error {
 	if err := os.Mkdir(path, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
@@ -297,7 +336,7 @@ func (service *eventService) status() eventStatus {
 	service.faultMu.Lock()
 	status := eventStatus{Faults: service.faultCount}
 	service.faultMu.Unlock()
-	for to, peer := range service.peers {
+	for to, peer := range service.peerList() {
 		if broken := peer.brokenReason(); broken != "" {
 			if status.Broken == nil {
 				status.Broken = map[string]string{}
@@ -320,7 +359,7 @@ func (service *eventService) closeInbound(peer string) {
 
 // bind connects to every peer once. A peer that is not there yet connects to us when it starts.
 func (service *eventService) bind() {
-	for _, peer := range service.peers {
+	for _, peer := range service.peerList() {
 		go peer.ensure()
 	}
 }
@@ -332,7 +371,7 @@ func (service *eventService) broadcast(state, route string) {
 		r := service.report()
 		n.Report = &r
 	}
-	for name, peer := range service.peers {
+	for name, peer := range service.peerList() {
 		if name != route {
 			go peer.notify(n)
 		}
@@ -426,7 +465,7 @@ func (service *eventService) submit(conn net.Conn) {
 		out.Encode(service.submitCrew(request))
 		return
 	}
-	peer := service.peers[request.To]
+	peer := service.peer(request.To)
 	if peer == nil || !service.sendTo[request.To] {
 		out.Encode(submitResult{Error: "peer_not_allowed"})
 		return
@@ -446,7 +485,7 @@ func (service *eventService) close() {
 	if service.listener != nil {
 		service.listener.Close()
 	}
-	for _, peer := range service.peers {
+	for _, peer := range service.peerList() {
 		peer.close()
 	}
 	service.inMu.Lock()
@@ -509,7 +548,11 @@ func (service *eventService) serve(conn net.Conn, from string) {
 			}
 		case request.Kind == "route.notice":
 			result = eventResult{Kind: "notice.result", ID: request.ID, Source: from, Recipient: service.id}
-			if service.noticed != nil {
+			if request.Notice.State == "joined" {
+				if service.joined != nil {
+					service.joined(from, *request.Notice)
+				}
+			} else if service.noticed != nil {
 				service.noticed(from, *request.Notice)
 			}
 		case service.receive[from]:

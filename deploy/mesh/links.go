@@ -45,7 +45,11 @@ type eventLink struct {
 	done    bool
 }
 
-var errPeerClosed = errors.New("peer closed")
+var (
+	errPeerClosed = errors.New("peer closed")
+	// The peer connects out only: this node reaches it on the connection it opens to us, never by dialing.
+	errConnectsToUs = errors.New("connects-to-us")
+)
 
 func newEventPeer(service *eventService, to, address string, options *tls.Config) *eventPeer {
 	peer := &eventPeer{service: service, to: to, tlsConfig: options}
@@ -101,9 +105,13 @@ func (peer *eventPeer) link(route int) (*eventLink, error) {
 		<-pending.done
 		return pending.link, pending.err
 	}
+	address := peer.routes[route]
+	if address == "" {
+		peer.mu.Unlock()
+		return nil, errConnectsToUs
+	}
 	pending := &dial{done: make(chan struct{})}
 	peer.dialing[route] = pending
-	address := peer.routes[route]
 	peer.mu.Unlock()
 
 	pending.link, pending.err = peer.connect(route, address)
@@ -125,6 +133,27 @@ func (peer *eventPeer) link(route int) (*eventLink, error) {
 		}
 	}
 	return pending.link, pending.err
+}
+
+// adopt makes a connection the peer opened to us (reverseALPN) this node's link to it, and reads it until it ends.
+// A connect-out-only node is reached this way.
+func (peer *eventPeer) adopt(conn *tls.Conn) {
+	link := &eventLink{peer: peer, route: 0, conn: conn, waiting: map[string]chan []byte{}}
+	peer.mu.Lock()
+	if peer.closed {
+		peer.mu.Unlock()
+		return
+	}
+	previous := peer.links[0]
+	peer.links[0] = link
+	peer.mu.Unlock()
+	if previous != nil {
+		previous.end()
+	}
+	if peer.service.linked != nil {
+		peer.service.linked(peer.to, true)
+	}
+	link.read()
 }
 
 // connect is one SYN, and a connection whose bytes go unacknowledged fails after one try (see oneShot). There is no
@@ -360,17 +389,19 @@ func (peer *eventPeer) request(event eventRequest) submitResult {
 	return submitResult{Error: "route_broken", Broken: broken, Faults: faults}
 }
 
-// notify tells the peer what this node found. A notice that cannot be delivered is itself a route found gone.
-func (peer *eventPeer) notify(n notice) {
+// notify tells the peer what this node found, and reports whether it arrived. A notice that cannot be delivered is
+// itself a route found gone.
+func (peer *eventPeer) notify(n notice) bool {
 	event := eventRequest{Kind: "route.notice", ID: newEventID(), Notice: &n}
 	for _, route := range peer.order() {
 		raw, roundTrip, _, _ := peer.exchange(route, event)
 		var result eventResult
 		if raw != nil && json.Unmarshal(raw, &result) == nil && result.Kind == "notice.result" && result.ID == event.ID {
 			peer.ran(roundTrip, result.ResidenceUS)
-			return
+			return true
 		}
 	}
+	return false
 }
 
 func (peer *eventPeer) restore(evidence string) submitResult {

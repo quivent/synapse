@@ -35,9 +35,16 @@ const window = 100
 const handshakeCapacity = 64
 
 type config struct {
-	ID     string            `json:"id"`
-	Bind   string            `json:"bind"`
-	Peers  map[string]string `json:"peers"`
+	ID string `json:"id"`
+	// The address this node listens on.
+	Bind string `json:"bind"`
+	// Where members reach this node, announced to each member it links with. Defaults to bind.
+	Advertise string `json:"advertise,omitempty"`
+	// This node cannot be reached (behind a router): it does not listen, and members reach it on connections it
+	// opens to them.
+	ConnectOut bool `json:"connect_out,omitempty"`
+	// The members this node dials. A joining node needs one; the rest learn it from the join event.
+	Peers map[string]string `json:"peers"`
 	Events *eventConfig      `json:"events,omitempty"`
 	// Local services this node offers its peers, and local ports that lead to a peer's service (forward.go).
 	Services map[string]serviceConfig `json:"services,omitempty"`
@@ -84,6 +91,184 @@ type mesh struct {
 	// Status is published on events. A send here asks the writer for one snapshot.
 	changed    chan struct{}
 	handshakes chan struct{}
+	dir        string
+	// Join events: members learned since configuration, kept in learned.json; reverse connections held to peers
+	// (connect-out only); peers this node announced itself to.
+	learned    map[string]string
+	advertised map[string]string // where each member says it is reached, from its own announcement
+	reversing  map[string]bool
+	announced  map[string]bool
+	introduced map[string]bool
+}
+
+const reverseALPN = "relay-mesh-reverse/1"
+
+// track makes room for a peer's link state.
+func (m *mesh) track(peer string) *linkState {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.links[peer] == nil {
+		m.links[peer] = &linkState{}
+	}
+	return m.links[peer]
+}
+
+// learn adds a member to this node, from a join event or from its first connection. It is kept in learned.json so a
+// restart still knows it. Returns whether anything changed.
+func (m *mesh) learn(name, address string) bool {
+	if name == m.cfg.ID || !nodeName.MatchString(name) {
+		return false
+	}
+	if configured, ok := m.cfg.Peers[name]; ok && configured != "" {
+		return false // the operator's configuration wins
+	}
+	m.track(name)
+	_, added := m.events.addPeer(name, address)
+	m.mu.Lock()
+	previous, known := m.learned[name]
+	changed := added || !known || previous != address
+	m.learned[name] = address
+	learned := make(map[string]string, len(m.learned))
+	for k, v := range m.learned {
+		learned[k] = v
+	}
+	m.mu.Unlock()
+	if changed {
+		if data, err := json.MarshalIndent(learned, "", " "); err == nil {
+			path := filepath.Join(m.dir, "learned.json")
+			if os.WriteFile(path+".new", data, 0600) == nil {
+				os.Rename(path+".new", path)
+			}
+		}
+		m.publish()
+	}
+	return changed
+}
+
+// joined is a join event: a node said where it is reached, to us or through a member. It is learned and passed to
+// every other member; passing on stops where nothing changed, so each member hears it once. A node that told us
+// itself is introduced to every member we know, so it can reach them too.
+func (m *mesh) joined(from string, n notice) {
+	if n.Route == m.cfg.ID || !nodeName.MatchString(n.Route) {
+		return
+	}
+	m.mu.Lock()
+	previous, known := m.advertised[n.Route]
+	m.advertised[n.Route] = n.Address
+	m.mu.Unlock()
+	learnedNew := m.learn(n.Route, n.Address)
+	if from == n.Route {
+		go m.introduce(n.Route)
+	}
+	if !learnedNew && known && previous == n.Address {
+		return
+	}
+	for name, peer := range m.events.peerList() {
+		if name != from && name != n.Route {
+			go peer.notify(n)
+		}
+	}
+	if learnedNew && n.Address != "" {
+		if peer := m.events.peer(n.Route); peer != nil {
+			go peer.ensure()
+		}
+	}
+}
+
+// introduce tells a node that joined through us where every other member is reached. Done once it has all arrived.
+func (m *mesh) introduce(name string) {
+	peer := m.events.peer(name)
+	if peer == nil {
+		return
+	}
+	m.mu.Lock()
+	if m.introduced[name] {
+		m.mu.Unlock()
+		return
+	}
+	members := map[string]string{}
+	for member, address := range m.advertised {
+		if member != name && address != "" {
+			members[member] = address
+		}
+	}
+	m.mu.Unlock()
+	for member, address := range members {
+		if !peer.notify(notice{State: "joined", Route: member, Address: address}) {
+			return // the link closed: the next time it comes up, introduce again
+		}
+	}
+	m.mu.Lock()
+	m.introduced[name] = true
+	m.mu.Unlock()
+}
+
+// announce tells a member where this node is reached, once per member per start.
+func (m *mesh) announce(peer string) {
+	m.mu.Lock()
+	done := m.announced[peer]
+	m.announced[peer] = true
+	m.mu.Unlock()
+	if p := m.events.peer(peer); p != nil && !done {
+		go p.notify(notice{State: "joined", Route: m.cfg.ID, Address: m.advertise()})
+	}
+}
+
+func (m *mesh) advertise() string {
+	if m.cfg.ConnectOut {
+		return ""
+	}
+	if m.cfg.Advertise != "" {
+		return m.cfg.Advertise
+	}
+	return m.cfg.Bind
+}
+
+// reverse holds the connection on which a member reaches this connect-out-only node: this node dials, then answers
+// the member's events on it. When it closes, one redial; if that fails the member is gone until an event (its link
+// back up, a notice that it is up) says otherwise.
+func (m *mesh) reverse(name string) {
+	if !m.cfg.ConnectOut {
+		return
+	}
+	m.mu.Lock()
+	if m.reversing[name] {
+		m.mu.Unlock()
+		return
+	}
+	m.reversing[name] = true
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.reversing, name)
+		m.mu.Unlock()
+	}()
+	peer := m.events.peer(name)
+	if peer == nil {
+		return
+	}
+	for range 2 {
+		peer.mu.Lock()
+		address := peer.routes[0]
+		peer.mu.Unlock()
+		if address == "" {
+			return
+		}
+		options := peer.tlsConfig.Clone()
+		options.NextProtos = []string{reverseALPN}
+		dialer := tls.Dialer{NetDialer: &net.Dialer{Control: oneShot, KeepAlive: -1}, Config: options}
+		raw, err := dialer.Dial("tcp", address)
+		if err != nil {
+			return
+		}
+		conn := raw.(*tls.Conn)
+		if conn.ConnectionState().NegotiatedProtocol != reverseALPN {
+			conn.Close()
+			return
+		}
+		m.events.serve(conn, name)
+		conn.Close()
+	}
 }
 
 func newMesh(dir string, cfg config, client *tls.Config) (*mesh, error) {
@@ -91,7 +276,9 @@ func newMesh(dir string, cfg config, client *tls.Config) (*mesh, error) {
 		return nil, fmt.Errorf("invalid mesh identity or empty peer list")
 	}
 	m := &mesh{cfg: cfg, links: map[string]*linkState{}, observed: map[string]report{}, heard: map[string]map[string]bool{},
-		changed: make(chan struct{}, 1), handshakes: make(chan struct{}, handshakeCapacity)}
+		changed: make(chan struct{}, 1), handshakes: make(chan struct{}, handshakeCapacity), dir: dir,
+		learned: map[string]string{}, advertised: map[string]string{}, reversing: map[string]bool{},
+		announced: map[string]bool{}, introduced: map[string]bool{}}
 	for id := range cfg.Peers {
 		if !nodeName.MatchString(id) || id == cfg.ID {
 			return nil, fmt.Errorf("invalid peer")
@@ -103,8 +290,16 @@ func newMesh(dir string, cfg config, client *tls.Config) (*mesh, error) {
 		return nil, err
 	}
 	events.meshEvents = meshEvents{changed: m.publish, linked: m.linked, ran: m.ran, noticed: m.noticed,
-		arrived: m.arrived, report: m.local}
+		joined: m.joined, arrived: m.arrived, report: m.local}
 	m.events = events
+	if data, err := os.ReadFile(filepath.Join(dir, "learned.json")); err == nil {
+		var learned map[string]string
+		if json.Unmarshal(data, &learned) == nil {
+			for name, address := range learned {
+				m.learn(name, address)
+			}
+		}
+	}
 	if m.forward, err = newForwarder(m, cfg); err != nil {
 		return nil, err
 	}
@@ -120,6 +315,17 @@ func (m *mesh) publish() {
 
 // linked is this node finding its route to a peer up, or gone. A change goes to every other peer as a notice.
 func (m *mesh) linked(peer string, up bool) {
+	if up {
+		m.announce(peer)
+		go m.reverse(peer)
+		m.mu.Lock()
+		_, joined := m.advertised[peer]
+		m.mu.Unlock()
+		if joined {
+			go m.introduce(peer) // a node that joined through us may have missed its introductions
+		}
+	}
+	m.track(peer)
 	m.mu.Lock()
 	s := m.links[peer]
 	changed := s.up != up || !s.seen
@@ -148,6 +354,7 @@ func (m *mesh) linked(peer string, up bool) {
 // ran records one stamped exchange with a peer: a real event timed by its own stamps.
 func (m *mesh) ran(peer string, roundTrip, residence time.Duration) {
 	wire := max(0, (roundTrip - residence).Microseconds())
+	m.track(peer)
 	m.mu.Lock()
 	s := m.links[peer]
 	if len(s.runs) < window {
@@ -176,11 +383,14 @@ func (m *mesh) noticed(from string, n notice) {
 	}
 	m.mu.Unlock()
 	m.publish()
+	if n.State == "up" {
+		go m.reverse(n.Route) // a member found up: hold the connection it reaches us on
+	}
 }
 
 // arrived is a peer connecting to this node: it is there, so this node connects back if it holds no connection.
 func (m *mesh) arrived(from string) {
-	if peer := m.events.peers[from]; peer != nil {
+	if peer := m.events.peer(from); peer != nil {
 		go peer.ensure()
 	}
 }
@@ -247,12 +457,21 @@ func (m *mesh) serve(conn *tls.Conn) {
 	if err != nil {
 		return
 	}
+	// The mesh certificate is the admission: a node it names is a member. One not known yet is learned now; where it
+	// is reached comes with its join event.
 	cert := conn.ConnectionState().PeerCertificates[0]
 	from := cert.Subject.CommonName
-	if _, allowed := m.cfg.Peers[from]; !allowed || cert.VerifyHostname(from) != nil {
+	if !nodeName.MatchString(from) || from == m.cfg.ID || cert.VerifyHostname(from) != nil {
 		return
 	}
+	if m.events.peer(from) == nil {
+		m.track(from)
+		m.events.addPeer(from, "") // reached on its own connections until its join event says where it listens
+	}
 	switch conn.ConnectionState().NegotiatedProtocol {
+	case reverseALPN:
+		m.events.peer(from).adopt(conn)
+		return
 	case eventALPN:
 		m.events.serve(conn, from)
 		return
@@ -384,7 +603,7 @@ func run(dir string) error {
 		return fmt.Errorf("invalid mesh CA")
 	}
 	server := &tls.Config{Certificates: []tls.Certificate{cert}, ClientCAs: ca, ClientAuth: tls.RequireAndVerifyClientCert,
-		MinVersion: tls.VersionTLS13, NextProtos: []string{eventALPN, streamALPN}}
+		MinVersion: tls.VersionTLS13, NextProtos: []string{eventALPN, streamALPN, reverseALPN}}
 	client := &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: ca, MinVersion: tls.VersionTLS13}
 	m, err := newMesh(dir, cfg, client)
 	if err != nil {
@@ -394,13 +613,16 @@ func run(dir string) error {
 	defer m.forward.close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// No kernel keepalive: a route is found gone by the send that needs it.
-	plain, err := (&net.ListenConfig{KeepAlive: -1}).Listen(ctx, "tcp", cfg.Bind)
-	if err != nil {
-		return err
+	// No kernel keepalive: a route is found gone by the send that needs it. A connect-out-only node does not listen.
+	var listener net.Listener
+	if !cfg.ConnectOut {
+		plain, err := (&net.ListenConfig{KeepAlive: -1}).Listen(ctx, "tcp", cfg.Bind)
+		if err != nil {
+			return err
+		}
+		listener = tls.NewListener(plain, server)
+		defer listener.Close()
 	}
-	listener := tls.NewListener(plain, server)
-	defer listener.Close()
 	if err := m.events.start(); err != nil {
 		return err
 	}
@@ -409,7 +631,9 @@ func run(dir string) error {
 	}
 	go func() {
 		<-ctx.Done()
-		listener.Close()
+		if listener != nil {
+			listener.Close()
+		}
 	}()
 	status := filepath.Join(dir, "status.json")
 	written := make(chan struct{})
@@ -431,6 +655,10 @@ func run(dir string) error {
 	}()
 	defer func() { stop(); <-written }()
 	m.events.bind()
+	if listener == nil {
+		<-ctx.Done()
+		return nil
+	}
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
