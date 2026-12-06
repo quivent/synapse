@@ -38,6 +38,8 @@ The **K** column marks the items this retires outright. **Intent** is why the cl
 
 ## A. Heartbeats and keepalives (presence by polling)
 
+**Decision (Jay, December 6):** fleet servers drop their pings entirely and hold direct mesh connections. We are our own middlemen and own the mesh: where a path needs an intermediary, it is one of our mesh nodes, never a third-party box with its own idle limit. No declared keepalive rhythm is kept for fleet traffic.
+
 | ID | Where | Clock | Intent | Proposal | K | Status |
 | --- | --- | --- | --- | --- | --- | --- |
 | A1 | `vision/server/fleet.mjs:98-111` | Server presence expires 30 s after the last heartbeat; grace periods for new enrollments | Show which servers are online and drop one that stops reporting; the grace lets a new enrollment appear before its first heartbeat | Presence is the held connection; leaving is its close or a `route.gone` | ✓ | Approved |
