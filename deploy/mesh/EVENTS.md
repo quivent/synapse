@@ -59,7 +59,11 @@ A peer that takes events and does not answer is stuck because it cannot carry it
 - Time is event time, not a clock. A peer declares ahead how many events it can hold unanswered, and the event that exceeds it is the moment it is unhealthy.
 - An authority that knows A sent to B marks B unhealthy at once and swaps in B+, declared ahead in B’s route record. Senders keep addressing B; the routing does not change from where they stand. B’s unanswered events go to B+ under the same IDs, and a late answer from B is evidence only.
 
-Who the authority is, and how B+ shares B’s receipts, are Relay protocol decisions still to be made. Until then the mesh has none: an event to a stuck peer waits for its reply, and today the sender’s exchange blocks.
+How B+ shares B’s receipts is a Relay protocol decision still to be made. Until the authority exists the mesh has none: an event to a stuck peer waits for its reply, and today the sender’s exchange blocks.
+
+## Authority (role; not built)
+
+The protocol has an Authority role: whoever knows that A sent to B, marks B unhealthy, and swaps in B+. The working position is that the Authority is a cohort, not a central authority. Its membership, how the cohort agrees, and what it holds are open Relay protocol decisions that need careful thought.
 
 ## Status
 
