@@ -67,7 +67,7 @@ The protocol has an Authority role: whoever knows that A sent to B, marks B unhe
 
 ## Doctor (role; not built)
 
-The protocol has a Doctor role: it tends the peer the Authority took out of service. A stuck peer may not be at fault, so the Doctor finds out why it could not carry its workload and returns it to service. Who the Doctor is, what it may do to a peer, and how a treated peer comes back are open Relay protocol decisions.
+The protocol has a Doctor role: it tends the peer the Authority took out of service. A stuck peer may not be at fault, so the Doctor finds out why it could not carry its workload and returns it to service. Who the Doctor is, what it may do to a peer, and how a treated peer comes back are open Relay protocol decisions. The plan to build self-hosted doctors is in [DOCTOR-PLAN.md](DOCTOR-PLAN.md).
 
 ## Status
 
