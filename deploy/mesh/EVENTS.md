@@ -65,6 +65,10 @@ How B+ shares B’s receipts is a Relay protocol decision still to be made. Unti
 
 The protocol has an Authority role: whoever knows that A sent to B, marks B unhealthy, and swaps in B+. The working position is that the Authority is a cohort, not a central authority. Its membership, how the cohort agrees, and what it holds are open Relay protocol decisions that need careful thought.
 
+## Doctor (role; not built)
+
+The protocol has a Doctor role: it tends the peer the Authority took out of service. A stuck peer may not be at fault, so the Doctor finds out why it could not carry its workload and returns it to service. Who the Doctor is, what it may do to a peer, and how a treated peer comes back are open Relay protocol decisions.
+
 ## Status
 
 `status.json` is written on events: a route found up or gone, a stamped run, a peer’s notice, a fault or a break. It names the daemon that wrote it with `pid` and, on Linux, the process `start` time. A reader learns that the daemon has exited from the kernel (a pidfd), not from the file’s age. A clean exit removes the file.
