@@ -134,6 +134,20 @@ func TestCrewEventGoesDirectlyToTheRecipientsDaemon(t *testing.T) {
 	}
 }
 
+func TestCrewEventBetweenEndpointsOnOneNodeStaysOnIt(t *testing.T) {
+	nodes, daemons, _ := crewMesh(t, true)
+	reply := nodes["bravo"].m.events.submitCrew(submitEvent{eventRequest: eventRequest{Kind: "crew.event",
+		Frame: crewFrameJSON("e9", "help", "bravo", "bravo")}})
+	if reply.Result == nil || reply.Result.Disposition != "delivered" || reply.Route != "local" {
+		t.Fatalf("unexpected reply %+v", reply)
+	}
+	daemons["b1"].mu.Lock()
+	defer daemons["b1"].mu.Unlock()
+	if len(daemons["b1"].from) != 1 || daemons["b1"].from[0] != "bravo" {
+		t.Fatalf("b1 should have one frame from bravo: %v", daemons["b1"].from)
+	}
+}
+
 func TestAnEndpointWithoutItsDaemonIsCertainNotDelivered(t *testing.T) {
 	nodes, _, _ := crewMesh(t, true)
 	reply := nodes["alpha"].m.events.submitCrew(submitEvent{eventRequest: eventRequest{Kind: "crew.event",

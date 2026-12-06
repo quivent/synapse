@@ -254,6 +254,14 @@ func (service *eventService) submitCrew(request submitEvent) submitResult {
 			return submitResult{Result: &eventResult{Kind: "crew.result", ID: request.ID, Disposition: "committed", Repeat: duplicate}}
 		}
 	}
+	if to == c.node && request.Kind == "crew.event" {
+		// Both endpoints on this node: straight to the recipient's daemon, no link involved.
+		answer, err := c.deliver(c.node, frame, request.Frame)
+		if err != nil {
+			return submitResult{Result: &eventResult{Kind: "crew.result", ID: request.ID, Disposition: err.Error()}}
+		}
+		return submitResult{Result: &eventResult{Kind: "crew.result", ID: request.ID, Disposition: "delivered", Answer: answer}, Route: "local"}
+	}
 	peer := service.peers[to]
 	if peer == nil {
 		return submitResult{Error: "unknown_recipient_node"}
