@@ -2,7 +2,7 @@ package main
 
 import (
 	"bufio"
-	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
@@ -21,11 +21,18 @@ import (
 	"time"
 )
 
-// Events have no deadlines. An exchange ends when the reply arrives or when the route is gone: the probe loop is the
-// first noticer and closes the route's connections. A send whose outcome is unknown goes once over the declared
-// alternate route; the receiver answers a repeat with its stored receipt and records a fault naming the sender, and
-// the sender records a fault naming the receiver. With no route to confirm it, the peer breaks loudly until an
-// operator restores it with evidence.
+// The mesh is daemons bound to sockets, sending events. Nothing polls and nothing waits on a clock.
+//
+// Each daemon connects to every peer once, when it starts, and a peer connecting to us is the event that makes us
+// connect back. One reader per connection hears every reply, and the close, the moment it happens. Every event is
+// stamped in and out at each daemon, and those stamps are the route's timing: a real event clocks itself.
+//
+// A route is found gone just in time, by a real send: its connection closes, its connect is refused, or its bytes
+// go unacknowledged (the kernel gives up after one try, as it does for a connect). The daemon that finds it tells
+// every other peer, as an event. What a sender needs when that happens is declared ahead: an alternate route takes
+// an event whose outcome is unknown, once; the receiver acts on an event ID once, answers a repeat with its stored
+// receipt and records a fault naming the sender, and the sender records one naming the receiver. With no route to
+// confirm it, the destination breaks loudly until an operator restores it with evidence.
 
 const (
 	eventALPN        = "relay-mesh-events/1"
@@ -39,24 +46,43 @@ var (
 )
 
 type eventConfig struct {
+	// Who this node may ask to act, and who may ask it. Notices about routes go between every pair of mesh peers.
 	SendTo      []string `json:"send_to"`
 	ReceiveFrom []string `json:"receive_from"`
-	// A second address for a send_to peer, under the same certificate name. It is taken once when the primary route
-	// cannot confirm an event.
+	// A second address for a peer, under the same certificate name. It is taken once when the primary route cannot
+	// confirm an event.
 	Alternates map[string]string `json:"alternates,omitempty"`
 }
 
+// A notice is one daemon telling another what it found: its route to a peer is gone, or up again. It carries the
+// sender's own link report.
+type notice struct {
+	State  string  `json:"state"`
+	Route  string  `json:"route"`
+	Report *report `json:"report,omitempty"`
+}
+
 type eventRequest struct {
-	Kind   string `json:"kind"`
-	ID     string `json:"id"`
-	Digest string `json:"sha256,omitempty"`
+	Kind   string  `json:"kind"`
+	ID     string  `json:"id"`
+	Digest string  `json:"sha256,omitempty"`
+	Notice *notice `json:"notice,omitempty"`
 }
 
 // artifact.result.read is accepted from senders of the earlier version, which looked results up after an unknown
 // exchange. This version resends the event instead.
 func (event eventRequest) valid() bool {
-	return eventID.MatchString(event.ID) && sha256ID.MatchString(event.Digest) &&
-		(event.Kind == "artifact.verify" || event.Kind == "artifact.result.read")
+	if !eventID.MatchString(event.ID) {
+		return false
+	}
+	switch event.Kind {
+	case "artifact.verify", "artifact.result.read":
+		return sha256ID.MatchString(event.Digest) && event.Notice == nil
+	case "route.notice":
+		n := event.Notice
+		return n != nil && (n.State == "gone" || n.State == "up") && nodeName.MatchString(n.Route) && event.Digest == ""
+	}
+	return false
 }
 
 type eventResult struct {
@@ -64,9 +90,9 @@ type eventResult struct {
 	ID          string `json:"id"`
 	Source      string `json:"source"`
 	Recipient   string `json:"recipient"`
-	SHA256      string `json:"sha256"`
-	Disposition string `json:"disposition"`
-	ActionUS    int64  `json:"action_us"`
+	SHA256      string `json:"sha256,omitempty"`
+	Disposition string `json:"disposition,omitempty"`
+	ActionUS    int64  `json:"action_us,omitempty"`
 	ObservedAt  string `json:"observed_at,omitempty"`
 	// Stamped by the receiver on the way in and out of this exchange.
 	ResidenceUS int64 `json:"residence_us,omitempty"`
@@ -99,12 +125,24 @@ type submitResult struct {
 	Error     string       `json:"error,omitempty"`
 }
 
+// The mesh hears about the routes through these. Any may be nil.
+type meshEvents struct {
+	changed func()                                                // status changed
+	linked  func(peer string, up bool)                            // this node's route to a peer came up, or was found gone
+	ran     func(peer string, roundTrip, residence time.Duration) // a stamped exchange completed
+	noticed func(from string, n notice)                           // a peer told us what it found
+	arrived func(from string)                                     // a peer connected to us
+	report  func() report                                         // this node's links, for notices
+}
+
 type eventService struct {
+	meshEvents
 	id          string
 	socketPath  string
 	listener    *net.UnixListener
-	receive     map[string]bool
-	send        map[string]*eventPeer
+	receive     map[string]bool // may ask this node to act
+	sendTo      map[string]bool // this node may ask them to act
+	peers       map[string]*eventPeer
 	artifacts   *os.Root
 	receipts    string
 	eventLocks  [64]sync.Mutex
@@ -115,8 +153,7 @@ type eventService struct {
 	faultCount  int
 	inMu        sync.Mutex
 	inbound     map[string]net.Conn
-	window      time.Duration // the mesh's declared rhythm: a handshake has this long, like a probe
-	changed     func()        // tells the mesh its status changed
+	closed      bool
 	// Exercise hook: when it returns true the receiver closes the connection instead of replying.
 	dropReply func() bool
 }
@@ -124,34 +161,38 @@ type eventService struct {
 func newEventService(dir string, cfg config, client *tls.Config) (*eventService, error) {
 	service := &eventService{
 		id: cfg.ID, socketPath: filepath.Join(dir, "event-control", "events.sock"),
-		receive: make(map[string]bool), send: make(map[string]*eventPeer), inbound: make(map[string]net.Conn),
-		localSlots: make(chan struct{}, 32), remoteSlots: make(chan struct{}, 32),
-		faultPath: filepath.Join(dir, "event-faults.jsonl"), window: cfg.Rhythm.window(),
+		receive: map[string]bool{}, sendTo: map[string]bool{}, peers: map[string]*eventPeer{},
+		inbound: map[string]net.Conn{}, localSlots: make(chan struct{}, 32), remoteSlots: make(chan struct{}, 32),
+		faultPath: filepath.Join(dir, "event-faults.jsonl"),
 	}
-	for _, from := range cfg.Events.ReceiveFrom {
+	for to, address := range cfg.Peers {
+		options := client.Clone()
+		options.ServerName = to
+		options.NextProtos = []string{eventALPN}
+		service.peers[to] = newEventPeer(service, to, address, options)
+	}
+	events := cfg.Events
+	if events == nil {
+		events = &eventConfig{}
+	}
+	for _, from := range events.ReceiveFrom {
 		if cfg.Peers[from] == "" || service.receive[from] {
 			return nil, fmt.Errorf("invalid event receiver allowlist peer %q", from)
 		}
 		service.receive[from] = true
 	}
-	for _, to := range cfg.Events.SendTo {
-		if cfg.Peers[to] == "" || service.send[to] != nil {
+	for _, to := range events.SendTo {
+		if cfg.Peers[to] == "" || service.sendTo[to] {
 			return nil, fmt.Errorf("invalid event sender allowlist peer %q", to)
 		}
-		options := client.Clone()
-		options.ServerName = to
-		options.NextProtos = []string{eventALPN}
-		service.send[to] = &eventPeer{to: to, from: cfg.ID, routes: []string{cfg.Peers[to]}, tlsConfig: options, window: service.window}
+		service.sendTo[to] = true
 	}
-	for to, address := range cfg.Events.Alternates {
-		peer := service.send[to]
+	for to, address := range events.Alternates {
+		peer := service.peers[to]
 		if peer == nil || address == "" || address == cfg.Peers[to] {
 			return nil, fmt.Errorf("invalid alternate route for %q", to)
 		}
-		peer.routes = append(peer.routes, address)
-	}
-	if len(service.receive) == 0 && len(service.send) == 0 {
-		return nil, fmt.Errorf("event service requires a peer allowlist")
+		peer.addRoute(address)
 	}
 	if len(service.receive) > 0 {
 		artifactDir := filepath.Join(dir, "artifacts")
@@ -184,15 +225,18 @@ func privateDirectory(path string) error {
 	return nil
 }
 
+func newEventID() string {
+	uuid := make([]byte, 16)
+	rand.Read(uuid)
+	uuid[6], uuid[8] = uuid[6]&0x0f|0x40, uuid[8]&0x3f|0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", uuid[:4], uuid[4:6], uuid[6:8], uuid[8:10], uuid[10:])
+}
+
 // fault records a route event durably and returns it. Faults are the feed a routing check reads.
 func (service *eventService) fault(event, observed, peer, route string) routeFault {
 	record := routeFault{At: time.Now().UTC().Format(time.RFC3339Nano), Event: event, Observed: observed, Peer: peer, Route: route}
 	line, _ := json.Marshal(record)
 	service.faultMu.Lock()
-	defer service.faultMu.Unlock()
-	if service.changed != nil {
-		defer service.changed()
-	}
 	service.faultCount++
 	file, err := os.OpenFile(service.faultPath, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0600)
 	if err == nil {
@@ -204,8 +248,12 @@ func (service *eventService) fault(event, observed, peer, route string) routeFau
 			err = closeErr
 		}
 	}
+	service.faultMu.Unlock()
 	if err != nil {
 		log.Printf("route fault not recorded: %v: %s", err, line)
+	}
+	if service.changed != nil {
+		service.changed()
 	}
 	return record
 }
@@ -219,24 +267,19 @@ func (service *eventService) status() eventStatus {
 	service.faultMu.Lock()
 	status := eventStatus{Faults: service.faultCount}
 	service.faultMu.Unlock()
-	for to, peer := range service.send {
-		peer.connMu.Lock()
-		if peer.broken != "" {
+	for to, peer := range service.peers {
+		if broken := peer.brokenReason(); broken != "" {
 			if status.Broken == nil {
 				status.Broken = map[string]string{}
 			}
-			status.Broken[to] = peer.broken
+			status.Broken[to] = broken
 		}
-		peer.connMu.Unlock()
 	}
 	return status
 }
 
-// routeGone is the probe loop noticing that the primary route to a peer is gone. Exchanges on it end now.
-func (service *eventService) routeGone(peer string) {
-	if sender := service.send[peer]; sender != nil {
-		sender.routeGone(0)
-	}
+// closeInbound ends a peer's connection to this node, as the peer's own exit would.
+func (service *eventService) closeInbound(peer string) {
 	service.inMu.Lock()
 	if conn := service.inbound[peer]; conn != nil {
 		conn.Close()
@@ -245,8 +288,29 @@ func (service *eventService) routeGone(peer string) {
 	service.inMu.Unlock()
 }
 
+// bind connects to every peer once. A peer that is not there yet connects to us when it starts.
+func (service *eventService) bind() {
+	for _, peer := range service.peers {
+		go peer.ensure()
+	}
+}
+
+// broadcast tells every other peer what this node found about its route to one of them.
+func (service *eventService) broadcast(state, route string) {
+	n := notice{State: state, Route: route}
+	if service.report != nil {
+		r := service.report()
+		n.Report = &r
+	}
+	for name, peer := range service.peers {
+		if name != route {
+			go peer.notify(n)
+		}
+	}
+}
+
 func (service *eventService) start() error {
-	if len(service.send) == 0 {
+	if len(service.sendTo) == 0 {
 		return nil
 	}
 	// Place the control socket in a private directory before it becomes reachable.
@@ -320,33 +384,31 @@ func (service *eventService) submit(conn net.Conn) {
 		out.Encode(submitResult{Error: "invalid_event"})
 		return
 	}
-	peer := service.send[request.To]
-	if peer == nil {
+	peer := service.peers[request.To]
+	if peer == nil || !service.sendTo[request.To] {
 		out.Encode(submitResult{Error: "peer_not_allowed"})
 		return
 	}
 	if request.Kind == "route.restore" {
-		out.Encode(peer.restore(service, request.Evidence))
+		out.Encode(peer.restore(request.Evidence))
 		return
 	}
 	if request.Kind != "artifact.verify" || !request.valid() {
 		out.Encode(submitResult{Error: "invalid_event"})
 		return
 	}
-	out.Encode(peer.request(service, request.eventRequest))
+	out.Encode(peer.request(request.eventRequest))
 }
 
 func (service *eventService) close() {
 	if service.listener != nil {
 		service.listener.Close()
 	}
-	for _, peer := range service.send {
-		peer.mu.Lock()
+	for _, peer := range service.peers {
 		peer.close()
-		peer.closed = true
-		peer.mu.Unlock()
 	}
 	service.inMu.Lock()
+	service.closed = true
 	for from, conn := range service.inbound {
 		conn.Close()
 		delete(service.inbound, from)
@@ -357,6 +419,7 @@ func (service *eventService) close() {
 	}
 }
 
+// serve answers one peer's connection to this node. The receiver stamps each event in and out.
 func (service *eventService) serve(conn net.Conn, from string) {
 	select {
 	case service.remoteSlots <- struct{}{}:
@@ -364,8 +427,13 @@ func (service *eventService) serve(conn net.Conn, from string) {
 	default:
 		return
 	}
-	// A sender keeps one connection per destination, so a new one supersedes the last.
+	// A peer keeps one connection to this node, so a new one supersedes the last.
 	service.inMu.Lock()
+	if service.closed {
+		service.inMu.Unlock()
+		conn.Close()
+		return
+	}
 	if previous := service.inbound[from]; previous != nil {
 		previous.Close()
 	}
@@ -378,7 +446,9 @@ func (service *eventService) serve(conn net.Conn, from string) {
 		}
 		service.inMu.Unlock()
 	}()
-	conn.SetDeadline(time.Time{})
+	if service.arrived != nil {
+		service.arrived(from)
+	}
 	in := scanEvent(conn)
 	out := json.NewEncoder(conn)
 	for in.Scan() {
@@ -387,7 +457,19 @@ func (service *eventService) serve(conn net.Conn, from string) {
 		if json.Unmarshal(in.Bytes(), &request) != nil || !request.valid() {
 			return
 		}
-		result := service.handle(from, request)
+		var result eventResult
+		switch {
+		case request.Kind == "route.notice":
+			result = eventResult{Kind: "notice.result", ID: request.ID, Source: from, Recipient: service.id}
+			if service.noticed != nil {
+				service.noticed(from, *request.Notice)
+			}
+		case service.receive[from]:
+			result = service.handle(from, request)
+		default:
+			result = eventResult{Kind: "artifact.result", ID: request.ID, Source: from, Recipient: service.id,
+				SHA256: request.Digest, Disposition: "not_allowed"}
+		}
 		if service.dropReply != nil && service.dropReply() {
 			return
 		}
@@ -507,194 +589,6 @@ func persistResult(dir, path string, result eventResult) error {
 		return err
 	}
 	return syncDirectory(dir)
-}
-
-func routeName(route int) string {
-	if route == 0 {
-		return "primary"
-	}
-	return "alternate"
-}
-
-type eventPeer struct {
-	mu        sync.Mutex // one exchange at a time
-	closed    bool
-	to        string
-	from      string
-	routes    []string // primary, then the declared alternate
-	current   int
-	tlsConfig *tls.Config
-	window    time.Duration
-
-	connMu    sync.Mutex // lets the probe loop end an exchange on a gone route
-	broken    string
-	conn      *tls.Conn
-	connRoute int
-	dialing   context.CancelFunc
-	dialRoute int
-	reader    *bufio.Scanner
-	writer    *json.Encoder
-}
-
-func (peer *eventPeer) close() {
-	peer.connMu.Lock()
-	defer peer.connMu.Unlock()
-	if peer.conn != nil {
-		peer.conn.Close()
-		peer.conn, peer.reader, peer.writer = nil, nil, nil
-	}
-}
-
-// drop closes one connection and forgets it if it is still the current one.
-func (peer *eventPeer) drop(conn *tls.Conn) {
-	conn.Close()
-	peer.connMu.Lock()
-	defer peer.connMu.Unlock()
-	if peer.conn == conn {
-		peer.conn, peer.reader, peer.writer = nil, nil, nil
-	}
-}
-
-func (peer *eventPeer) routeGone(route int) {
-	peer.connMu.Lock()
-	defer peer.connMu.Unlock()
-	if peer.dialing != nil && peer.dialRoute == route {
-		peer.dialing()
-	}
-	if peer.conn != nil && peer.connRoute == route {
-		peer.conn.Close()
-		peer.conn, peer.reader, peer.writer = nil, nil, nil
-	}
-}
-
-// attempt sends one event over one route. sent reports whether any of it may have reached the receiver.
-func (peer *eventPeer) attempt(route int, event eventRequest) (result *eventResult, roundTrip time.Duration, sent bool, observed string) {
-	peer.connMu.Lock()
-	if peer.conn != nil && peer.connRoute != route {
-		peer.conn.Close()
-		peer.conn, peer.reader, peer.writer = nil, nil, nil
-	}
-	conn, reader, writer := peer.conn, peer.reader, peer.writer
-	peer.connMu.Unlock()
-	if conn != nil && !idle(conn) {
-		peer.drop(conn)
-		conn = nil
-	}
-	if conn == nil {
-		// The connect is one SYN; the handshake gets the mesh's declared window, the same rule a probe meets.
-		ctx, cancel := context.WithTimeout(context.Background(), peer.window)
-		peer.connMu.Lock()
-		peer.dialing, peer.dialRoute = cancel, route
-		peer.connMu.Unlock()
-		dialer := tls.Dialer{NetDialer: &net.Dialer{Control: oneShot, KeepAlive: -1}, Config: peer.tlsConfig}
-		raw, err := dialer.DialContext(ctx, "tcp", peer.routes[route])
-		peer.connMu.Lock()
-		peer.dialing = nil
-		peer.connMu.Unlock()
-		cancel()
-		if err != nil {
-			return nil, 0, false, "unreachable"
-		}
-		conn = raw.(*tls.Conn)
-		if conn.ConnectionState().NegotiatedProtocol != eventALPN {
-			conn.Close()
-			return nil, 0, false, "protocol-unavailable"
-		}
-		reader, writer = scanEvent(conn), json.NewEncoder(conn)
-		peer.connMu.Lock()
-		peer.conn, peer.connRoute, peer.reader, peer.writer = conn, route, reader, writer
-		peer.connMu.Unlock()
-	}
-
-	started := time.Now()
-	if writer.Encode(event) != nil || !reader.Scan() {
-		peer.drop(conn)
-		return nil, 0, true, "unknown-send"
-	}
-	roundTrip = time.Since(started)
-	var reply eventResult
-	if json.Unmarshal(reader.Bytes(), &reply) != nil || reply.Kind != "artifact.result" || reply.ID != event.ID ||
-		reply.SHA256 != event.Digest || reply.Source != peer.from || reply.Recipient != peer.to {
-		peer.drop(conn)
-		return nil, 0, true, "protocol-fault"
-	}
-	return &reply, roundTrip, true, ""
-}
-
-func (peer *eventPeer) request(service *eventService, event eventRequest) submitResult {
-	// One persistent connection per destination. Concurrent local callers can use other peers immediately, while a
-	// busy peer returns backpressure.
-	if !peer.mu.TryLock() {
-		return submitResult{Error: "peer_busy"}
-	}
-	defer peer.mu.Unlock()
-	if peer.closed {
-		return submitResult{Error: "peer_closed"}
-	}
-	peer.connMu.Lock()
-	broken := peer.broken
-	peer.connMu.Unlock()
-	if broken != "" {
-		return submitResult{Error: "route_broken", Broken: broken}
-	}
-
-	var faults []routeFault
-	note := func(route int, observed string) {
-		faults = append(faults, service.fault(event.ID, observed, peer.to, routeName(route)))
-	}
-	order := []int{peer.current}
-	if len(peer.routes) > 1 {
-		order = append(order, 1-peer.current)
-	}
-	unknown := false
-	for _, route := range order {
-		result, roundTrip, sent, observed := peer.attempt(route, event)
-		if result == nil {
-			note(route, observed)
-			unknown = unknown || sent
-			continue
-		}
-		// The route that confirmed carries the next event.
-		peer.current = route
-		if result.Repeat {
-			note(route, "repeat:artifact.result")
-		}
-		reply := submitResult{Result: result, Route: routeName(route), RequestUS: roundTrip.Microseconds(), Faults: faults}
-		if result.ResidenceUS > 0 {
-			reply.WireUS = max(0, reply.RequestUS-result.ResidenceUS)
-		}
-		return reply
-	}
-	if !unknown {
-		// Nothing was sent on any route: the event certainly did not arrive.
-		return submitResult{Error: "peer_unavailable", Faults: faults}
-	}
-	if len(peer.routes) == 1 {
-		note(0, "no-alternate-declared")
-	}
-	peer.connMu.Lock()
-	peer.broken = "event " + event.ID + " was sent and no route confirmed it"
-	broken = peer.broken
-	peer.connMu.Unlock()
-	if service.changed != nil {
-		service.changed()
-	}
-	return submitResult{Error: "route_broken", Broken: broken, Faults: faults}
-}
-
-func (peer *eventPeer) restore(service *eventService, evidence string) submitResult {
-	if strings.TrimSpace(evidence) == "" {
-		return submitResult{Error: "evidence_required"}
-	}
-	peer.mu.Lock()
-	defer peer.mu.Unlock()
-	peer.connMu.Lock()
-	defer peer.connMu.Unlock()
-	if peer.broken == "" {
-		return submitResult{Error: "route_not_broken"}
-	}
-	peer.broken = ""
-	return submitResult{Faults: []routeFault{service.fault("", "restored: "+evidence, peer.to, "")}}
 }
 
 func control(dir string, request submitEvent) (submitResult, error) {

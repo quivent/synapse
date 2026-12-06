@@ -7,9 +7,17 @@ GO111MODULE=off go build -o /tmp/relay-mesh ./deploy/mesh
 GO111MODULE=off go test -race ./deploy/mesh
 ```
 
-On the originating node, add `"events": {"send_to": ["worker"]}` to its mesh configuration. On the receiving node, add `"events": {"receive_from": ["origin"]}`. Use the exact certificate names already in the mesh peer maps. The event service uses the existing mutual TLS port and opens a separate persistent connection for events.
+The mesh is daemons bound to sockets, sending events. It never polls and never waits on a clock.
 
-Declare an alternate route for a destination with `"alternates": {"worker": "198.51.100.27:7443"}`: a second address that presents the same certificate name. With no alternate, a send whose outcome is unknown breaks the route.
+## Binding
+
+Each daemon connects to every peer in its `peers` map once, when it starts, and holds the connection. A peer that is not running yet connects to us when it starts, and that connection is the event that makes us connect back. One reader per connection hears every reply, and the connection closing, the moment it happens. All peers exchange notices; actions need the allowlists below.
+
+## Events and allowlists
+
+On the originating node, add `"events": {"send_to": ["worker"]}` to its mesh configuration. On the receiving node, add `"events": {"receive_from": ["origin"]}`. Use the exact certificate names already in the mesh peer maps. A peer outside `receive_from` that asks for an action gets the disposition `not_allowed`.
+
+Declare an alternate route for a peer with `"alternates": {"worker": "198.51.100.27:7443"}`: a second address that presents the same certificate name. With no alternate, a send whose outcome is unknown breaks the route.
 
 Place the artifact under the receiver’s configuration directory at `artifacts/<sha256>`. The directory is private to the daemon. The artifact must be a regular file no larger than 16 KiB, the same ceiling as a Valence request body. A larger one is refused: the result’s disposition is `refused`. Run the command as the originating daemon’s user with a fresh event UUID.
 
@@ -19,11 +27,15 @@ Place the artifact under the receiver’s configuration directory at `artifacts/
 
 The receiver verifies the content and stores the correlated action result under `event-receipts/` before replying. A successful verification exits zero.
 
-## Rhythm, not timeouts
+## Stamps
 
-The mesh declares one rhythm in every node’s configuration, like a chain’s slot: `"rhythm": {"slot_ms": 300, "missed_slots": 6}` (the defaults). Each node probes every peer once a slot. A peer that misses its declared slots is gone. The node that notices first closes that route’s event exchanges at once, and every later probe it sends carries the gone route to its other peers. `status.json` lists each gone route with the nodes that report it.
+A real event clocks itself. Each daemon stamps an event on the way in and out. The reply carries the receiver’s `residence_us`; the sender reports its own round trip as `request_us` and the difference as `wire_us`. `action_us` is the artifact check inside the residence. Each link in `status.json` keeps the wire times of its last 100 runs (`samples`, `p50_us`, `p95_us`, `p99_us`) and when the last one ran (`last_run`). A route nobody used has no figures.
 
-Nothing else waits on a clock. A connect is one SYN where the kernel allows it (macOS one second; Linux’s minimum, one retransmission). A TLS handshake gets the declared window, the same rule a probe meets. An event exchange has no deadline: it ends when the reply arrives or the route is gone. Kernel keepalive is off; the rhythm is the only detector.
+## Gone, just in time
+
+A route is found gone by the send that needs it: its connection closes, its connect is refused, or its bytes go unacknowledged. The kernel gives up after one try: a connect is one SYN (macOS: a single SYN answered within a second; Linux: its minimum, one retransmission), and bytes unacknowledged for a second end the connection (Windows: one second for both). There is no deadline on a reply. A route nobody uses is not checked: nothing can be lost on it.
+
+The daemon that finds a route gone, or up again, tells every other peer as a notice carrying its own link report. `status.json` lists each gone route with the nodes that report it.
 
 ## Unknown outcomes
 
@@ -41,13 +53,13 @@ Faults are appended to `event-faults.jsonl` in the configuration directory. `sta
 
 ## Status
 
-`status.json` is written on events, never on a timer: a route coming up or going, a peer’s gone list changing, a fault or a break, and a completed collection round (every connected peer has reported since the last snapshot; on a node that is not the collector, the collector taking its report). It names the daemon that wrote it with `pid` and, on Linux, the process `start` time. A reader learns that the daemon has exited from the kernel (a pidfd), not from the file’s age. A clean exit removes the file.
+`status.json` is written on events: a route found up or gone, a stamped run, a peer’s notice, a fault or a break. It names the daemon that wrote it with `pid` and, on Linux, the process `start` time. A reader learns that the daemon has exited from the kernel (a pidfd), not from the file’s age. A clean exit removes the file.
 
-## Stamps
+## Rollout
 
-Each daemon stamps an event on the way in and out. The reply carries the receiver’s `residence_us`; the sender reports its own round trip as `request_us` and the difference as `wire_us`. `action_us` is the artifact check inside the residence. Receivers of the earlier version omit `residence_us`, and then `wire_us` is absent.
+Nodes of the earlier version still probe on a timer. This version answers their probes and asks nothing; delete that responder once every node runs this one. Receivers still answer `artifact.result.read` lookups from senders of the earlier version. This version resends the event instead.
 
-Receivers still answer `artifact.result.read` lookups from senders of the earlier version. This version resends the event instead.
+Connections in their TLS handshake have no deadline. A declared capacity of 64 bounds them; a node at capacity closes new connections until one finishes.
 
 ## Exercise
 

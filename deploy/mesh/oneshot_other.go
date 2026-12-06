@@ -1,8 +1,8 @@
-//go:build !linux && !darwin
+//go:build !linux && !darwin && !windows
 
 package main
 
 import "syscall"
 
-// oneShot leaves the connect to the kernel's own schedule where no per-socket option exists.
+// oneShot leaves connects and retransmission to the kernel's own schedule where no per-socket option exists.
 func oneShot(network, address string, raw syscall.RawConn) error { return nil }

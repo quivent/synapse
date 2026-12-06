@@ -1,8 +1,5 @@
-// relay-mesh maintains authenticated peer connections and measures application RTT.
-//
-// The mesh keeps one declared rhythm, like a chain's slot: a probe goes to every peer each slot, and a peer that
-// misses the declared number of slots is gone. The node that notices first closes the route's exchanges and tells
-// every other peer in its next probe. Nothing else in the mesh waits on a clock.
+// relay-mesh binds Relay's daemons to each other with authenticated, held connections and carries events between
+// them. It never polls: what it knows about a route comes from real events (see events.go).
 package main
 
 import (
@@ -24,56 +21,35 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
+// The last stamped runs kept per route for its percentiles.
 const window = 100
 
-type rhythm struct {
-	SlotMS      int `json:"slot_ms,omitempty"`
-	MissedSlots int `json:"missed_slots,omitempty"`
-}
-
-func (r rhythm) slot() time.Duration {
-	if r.SlotMS == 0 {
-		return 300 * time.Millisecond
-	}
-	return time.Duration(r.SlotMS) * time.Millisecond
-}
-
-// window is how long a peer has to answer before it has missed its declared slots.
-func (r rhythm) window() time.Duration {
-	missed := r.MissedSlots
-	if missed == 0 {
-		missed = 6
-	}
-	return time.Duration(missed) * r.slot()
-}
-
-func (r rhythm) valid() bool {
-	return (r.SlotMS == 0 || r.SlotMS >= 10 && r.SlotMS <= 10000) && (r.MissedSlots == 0 || r.MissedSlots >= 2 && r.MissedSlots <= 100)
-}
+// Connections still in their TLS handshake. There is no handshake deadline; this declared capacity bounds them.
+const handshakeCapacity = 64
 
 type config struct {
-	ID        string            `json:"id"`
-	Bind      string            `json:"bind"`
-	Peers     map[string]string `json:"peers"`
-	Collector bool              `json:"collector"`
-	Rhythm    rhythm            `json:"rhythm,omitempty"`
-	Events    *eventConfig      `json:"events,omitempty"`
+	ID     string            `json:"id"`
+	Bind   string            `json:"bind"`
+	Peers  map[string]string `json:"peers"`
+	Events *eventConfig      `json:"events,omitempty"`
 }
 
 type link struct {
 	To        string `json:"to"`
 	Connected bool   `json:"connected"`
-	Samples   int    `json:"samples"`
-	P50       int64  `json:"p50_us"`
-	P95       int64  `json:"p95_us"`
-	P99       int64  `json:"p99_us"`
+	// Timing from stamped events: each run's round trip less the receiver's residence.
+	Samples int    `json:"samples"`
+	P50     int64  `json:"p50_us"`
+	P95     int64  `json:"p95_us"`
+	P99     int64  `json:"p99_us"`
+	LastRun string `json:"last_run,omitempty"`
 }
 
 type report struct {
@@ -81,112 +57,113 @@ type report struct {
 	Links []link `json:"links"`
 }
 
-type probe struct {
-	Sequence uint64 `json:"seq"`
-	Collect  bool   `json:"collect,omitempty"`
-	// Routes the sender has seen go: its part of the mesh's shared view.
-	Gone []string `json:"gone,omitempty"`
-}
-type pong struct {
-	Sequence uint64  `json:"seq"`
-	Report   *report `json:"report,omitempty"`
+type linkState struct {
+	up   bool
+	seen bool // found up or gone at least once; a route never used is neither
+	runs []int64
+	next int
+	last time.Time
 }
 
-type series struct {
-	up      bool
-	seen    bool
-	samples []int64
-	next    int
-}
-type observation struct {
-	report report
-	at     time.Time
-}
 type mesh struct {
 	cfg      config
 	mu       sync.Mutex
-	series   map[string]*series
-	observed map[string]observation
-	heard    map[string][]string // peer -> routes it reports gone
+	links    map[string]*linkState
+	observed map[string]report          // each peer's own report, from its latest notice
+	heard    map[string]map[string]bool // peer -> routes it reports gone
 	events   *eventService
-	// Status is published on events: a route coming or going, a peer's gone list changing, a completed collection
-	// round, this node's report being collected, a fault or a break. A send here asks the writer for one snapshot.
-	changed   chan struct{}
-	collected map[string]bool
+	// Status is published on events. A send here asks the writer for one snapshot.
+	changed    chan struct{}
+	handshakes chan struct{}
+}
+
+func newMesh(dir string, cfg config, client *tls.Config) (*mesh, error) {
+	if !nodeName.MatchString(cfg.ID) || len(cfg.Peers) == 0 {
+		return nil, fmt.Errorf("invalid mesh identity or empty peer list")
+	}
+	m := &mesh{cfg: cfg, links: map[string]*linkState{}, observed: map[string]report{}, heard: map[string]map[string]bool{},
+		changed: make(chan struct{}, 1), handshakes: make(chan struct{}, handshakeCapacity)}
+	for id := range cfg.Peers {
+		if !nodeName.MatchString(id) || id == cfg.ID {
+			return nil, fmt.Errorf("invalid peer")
+		}
+		m.links[id] = &linkState{}
+	}
+	events, err := newEventService(dir, cfg, client)
+	if err != nil {
+		return nil, err
+	}
+	events.meshEvents = meshEvents{changed: m.publish, linked: m.linked, ran: m.ran, noticed: m.noticed,
+		arrived: m.arrived, report: m.local}
+	m.events = events
+	return m, nil
 }
 
 func (m *mesh) publish() {
-	if m.changed == nil {
-		return
-	}
 	select {
 	case m.changed <- struct{}{}:
 	default:
 	}
 }
 
-// update records an answer from a peer. Any answer means the route is up; only a plain probe's round trip is a
-// latency sample, since a collection probe also carries the peer's report.
-func (m *mesh) update(to string, rtt time.Duration, sample bool) {
+// linked is this node finding its route to a peer up, or gone. A change goes to every other peer as a notice.
+func (m *mesh) linked(peer string, up bool) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	s := m.series[to]
-	if !s.up {
-		defer m.publish()
-	}
-	s.up, s.seen = true, true
-	if !sample {
-		return
-	}
-	if len(s.samples) < window {
-		s.samples = append(s.samples, rtt.Microseconds())
-		return
-	}
-	s.samples[s.next] = rtt.Microseconds()
-	s.next = (s.next + 1) % window
-}
-
-// lost is this node noticing that its route to a peer is gone. Exchanges on the route end now, and the next probe to
-// every other peer carries the news.
-func (m *mesh) lost(to string) {
-	m.mu.Lock()
-	s := m.series[to]
-	was := s.up
-	s.up = false
-	s.samples = s.samples[:0]
-	s.next = 0
-	delete(m.observed, to)
-	m.mu.Unlock()
-	if was {
-		if m.events != nil {
-			m.events.routeGone(to)
-		}
-		m.publish()
-	}
-}
-
-// collect stores a peer's report. When every connected peer has reported since the last snapshot, the round is
-// complete and the snapshot goes out.
-func (m *mesh) collect(from string, r report) {
-	m.mu.Lock()
-	m.observed[from] = observation{report: r, at: time.Now()}
-	if m.collected == nil {
-		m.collected = map[string]bool{}
-	}
-	m.collected[from] = true
-	complete := true
-	for name, s := range m.series {
-		if s.up && !m.collected[name] {
-			complete = false
-			break
-		}
-	}
-	if complete {
-		clear(m.collected)
+	s := m.links[peer]
+	changed := s.up != up || !s.seen
+	s.up, s.seen = up, true
+	if !up {
+		delete(m.observed, peer)
 	}
 	m.mu.Unlock()
-	if complete {
-		m.publish()
+	if !changed {
+		return
+	}
+	m.publish()
+	state := "gone"
+	if up {
+		state = "up"
+	}
+	m.events.broadcast(state, peer)
+}
+
+// ran records one stamped exchange with a peer: a real event timed by its own stamps.
+func (m *mesh) ran(peer string, roundTrip, residence time.Duration) {
+	wire := max(0, (roundTrip - residence).Microseconds())
+	m.mu.Lock()
+	s := m.links[peer]
+	if len(s.runs) < window {
+		s.runs = append(s.runs, wire)
+	} else {
+		s.runs[s.next] = wire
+		s.next = (s.next + 1) % window
+	}
+	s.last = time.Now()
+	m.mu.Unlock()
+	m.publish()
+}
+
+func (m *mesh) noticed(from string, n notice) {
+	m.mu.Lock()
+	if m.heard[from] == nil {
+		m.heard[from] = map[string]bool{}
+	}
+	if n.State == "gone" {
+		m.heard[from][n.Route] = true
+	} else {
+		delete(m.heard[from], n.Route)
+	}
+	if n.Report != nil && n.Report.ID == from {
+		m.observed[from] = *n.Report
+	}
+	m.mu.Unlock()
+	m.publish()
+}
+
+// arrived is a peer connecting to this node: it is there, so this node connects back if it holds no connection.
+func (m *mesh) arrived(from string) {
+	if peer := m.events.peers[from]; peer != nil {
+		go peer.ensure()
 	}
 }
 
@@ -194,7 +171,7 @@ func (m *mesh) gone() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var routes []string
-	for name, s := range m.series {
+	for name, s := range m.links {
 		if s.seen && !s.up {
 			routes = append(routes, name)
 		}
@@ -206,14 +183,15 @@ func (m *mesh) gone() []string {
 func (m *mesh) local() report {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	r := report{ID: m.cfg.ID, Links: make([]link, 0, len(m.series))}
-	for name, s := range m.series {
-		l := link{To: name, Connected: s.up, Samples: len(s.samples)}
-		if len(s.samples) > 0 {
-			ordered := append([]int64(nil), s.samples...)
+	r := report{ID: m.cfg.ID, Links: make([]link, 0, len(m.links))}
+	for name, s := range m.links {
+		l := link{To: name, Connected: s.up, Samples: len(s.runs)}
+		if len(s.runs) > 0 {
+			ordered := append([]int64(nil), s.runs...)
 			sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
 			q := func(p int) int64 { return ordered[(len(ordered)*p+99)/100-1] }
 			l.P50, l.P95, l.P99 = q(50), q(95), q(99)
+			l.LastRun = s.last.UTC().Format(time.RFC3339Nano)
 		}
 		r.Links = append(r.Links, l)
 	}
@@ -221,56 +199,54 @@ func (m *mesh) local() report {
 	return r
 }
 
+// Probes from nodes of the earlier version, which still poll. This node answers them and asks nothing.
+type probe struct {
+	Sequence uint64 `json:"seq"`
+	Collect  bool   `json:"collect,omitempty"`
+}
+type pong struct {
+	Sequence uint64  `json:"seq"`
+	Report   *report `json:"report,omitempty"`
+}
+
 func (m *mesh) serve(conn *tls.Conn) {
 	defer conn.Close()
-	conn.SetDeadline(time.Now().Add(m.cfg.Rhythm.window()))
-	if conn.Handshake() != nil {
+	select {
+	case m.handshakes <- struct{}{}:
+	default:
+		return
+	}
+	if raw, ok := conn.NetConn().(syscall.Conn); ok {
+		if control, err := raw.SyscallConn(); err == nil {
+			oneShot("tcp", "", control)
+		}
+	}
+	err := conn.Handshake()
+	<-m.handshakes
+	if err != nil {
 		return
 	}
 	cert := conn.ConnectionState().PeerCertificates[0]
-	if _, allowed := m.cfg.Peers[cert.Subject.CommonName]; !allowed {
-		return
-	}
-	if cert.VerifyHostname(cert.Subject.CommonName) != nil {
+	from := cert.Subject.CommonName
+	if _, allowed := m.cfg.Peers[from]; !allowed || cert.VerifyHostname(from) != nil {
 		return
 	}
 	if conn.ConnectionState().NegotiatedProtocol == eventALPN {
-		if m.events != nil && m.events.receive[cert.Subject.CommonName] {
-			m.events.serve(conn, cert.Subject.CommonName)
-		}
+		m.events.serve(conn, from)
 		return
 	}
 	scan := bufio.NewScanner(conn)
 	scan.Buffer(make([]byte, 1024), 4096)
 	out := json.NewEncoder(conn)
-	from := cert.Subject.CommonName
-	for {
-		// The peer probes once a slot; one that misses its declared slots is gone.
-		conn.SetDeadline(time.Now().Add(m.cfg.Rhythm.window()))
-		if !scan.Scan() {
-			return
-		}
+	for scan.Scan() {
 		var in probe
 		if json.Unmarshal(scan.Bytes(), &in) != nil || in.Sequence == 0 {
 			return
-		}
-		m.mu.Lock()
-		changed := !slices.Equal(m.heard[from], in.Gone)
-		if len(in.Gone) == 0 {
-			delete(m.heard, from)
-		} else {
-			m.heard[from] = in.Gone
-		}
-		m.mu.Unlock()
-		if changed {
-			m.publish()
 		}
 		answer := pong{Sequence: in.Sequence}
 		if in.Collect {
 			r := m.local()
 			answer.Report = &r
-			// The collector just took this node's report; the local snapshot carries the same figures.
-			m.publish()
 		}
 		if out.Encode(answer) != nil {
 			return
@@ -278,81 +254,19 @@ func (m *mesh) serve(conn *tls.Conn) {
 	}
 }
 
-func (m *mesh) peer(ctx context.Context, id, address string, client *tls.Config) {
-	slot := time.NewTicker(m.cfg.Rhythm.slot())
-	defer slot.Stop()
-	for ctx.Err() == nil {
-		if err := m.exchange(ctx, id, address, client); err != nil {
-			m.lost(id)
-			// Try again at the next slot.
-			select {
-			case <-ctx.Done():
-				return
-			case <-slot.C:
-			}
-		}
-	}
-}
-
-func (m *mesh) exchange(ctx context.Context, id, address string, client *tls.Config) error {
-	options := client.Clone()
-	options.ServerName = id
-	// One SYN for the connect; the handshake has the declared window, like any probe.
-	dialer := tls.Dialer{NetDialer: &net.Dialer{Control: oneShot, KeepAlive: -1}, Config: options}
-	handshake, cancel := context.WithTimeout(ctx, m.cfg.Rhythm.window())
-	conn, err := dialer.DialContext(handshake, "tcp", address)
-	cancel()
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	scan := bufio.NewScanner(conn)
-	scan.Buffer(make([]byte, 1024), 16*1024)
-	out := json.NewEncoder(conn)
-	tick := time.NewTicker(m.cfg.Rhythm.slot())
-	defer tick.Stop()
-	for seq := uint64(1); ; seq++ {
-		collect := m.cfg.Collector && seq%5 == 1
-		conn.SetDeadline(time.Now().Add(m.cfg.Rhythm.window()))
-		start := time.Now()
-		if err := out.Encode(probe{Sequence: seq, Collect: collect, Gone: m.gone()}); err != nil {
-			return err
-		}
-		if !scan.Scan() {
-			return fmt.Errorf("peer response ended: %v", scan.Err())
-		}
-		rtt := time.Since(start)
-		var response pong
-		if json.Unmarshal(scan.Bytes(), &response) != nil || response.Sequence != seq {
-			return fmt.Errorf("unexpected peer response")
-		}
-		m.update(id, rtt, !collect)
-		if collect && response.Report != nil && response.Report.ID == id {
-			m.collect(id, *response.Report)
-		}
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-tick.C:
-		}
-	}
-}
-
 func (m *mesh) snapshot(path string) error {
-	local := m.local()
-	reports := []report{local}
+	reports := []report{m.local()}
 	// Each route and the nodes that report it gone, this one included.
 	gone := map[string][]string{}
 	for _, route := range m.gone() {
 		gone[route] = append(gone[route], m.cfg.ID)
 	}
 	m.mu.Lock()
-	// A peer's report leaves with its route, so every one here is current.
 	for _, remote := range m.observed {
-		reports = append(reports, remote.report)
+		reports = append(reports, remote)
 	}
 	for reporter, routes := range m.heard {
-		for _, route := range routes {
+		for route := range routes {
 			gone[route] = append(gone[route], reporter)
 		}
 	}
@@ -361,21 +275,16 @@ func (m *mesh) snapshot(path string) error {
 		sort.Strings(reporters)
 	}
 	sort.Slice(reports, func(i, j int) bool { return reports[i].ID < reports[j].ID })
-	var events *eventStatus
-	if m.events != nil {
-		status := m.events.status()
-		events = &status
-	}
+	status := m.events.status()
 	value := struct {
 		At int64 `json:"at_ms"`
 		// The daemon that wrote this. A reader learns it has exited from the kernel, not from the file's age.
 		PID     int                 `json:"pid"`
 		Start   string              `json:"start,omitempty"`
-		Rhythm  rhythm              `json:"rhythm"`
 		Reports []report            `json:"reports"`
 		Gone    map[string][]string `json:"gone,omitempty"`
-		Events  *eventStatus        `json:"events,omitempty"`
-	}{time.Now().UnixMilli(), os.Getpid(), processStart(), rhythm{int(m.cfg.Rhythm.slot() / time.Millisecond), int(m.cfg.Rhythm.window() / m.cfg.Rhythm.slot())}, reports, gone, events}
+		Events  eventStatus         `json:"events"`
+	}{time.Now().UnixMilli(), os.Getpid(), processStart(), reports, gone, status}
 	data, err := json.Marshal(value)
 	if err != nil {
 		return err
@@ -431,22 +340,9 @@ func run(dir string) error {
 	if err != nil {
 		return err
 	}
-	m := mesh{series: map[string]*series{}, observed: map[string]observation{}, heard: map[string][]string{},
-		changed: make(chan struct{}, 1)}
-	if err = json.Unmarshal(data, &m.cfg); err != nil {
+	var cfg config
+	if err = json.Unmarshal(data, &cfg); err != nil {
 		return err
-	}
-	if !nodeName.MatchString(m.cfg.ID) || len(m.cfg.Peers) == 0 {
-		return fmt.Errorf("invalid mesh identity or empty peer list")
-	}
-	if !m.cfg.Rhythm.valid() {
-		return fmt.Errorf("invalid rhythm: slot_ms 10-10000, missed_slots 2-100")
-	}
-	for id := range m.cfg.Peers {
-		if !nodeName.MatchString(id) || id == m.cfg.ID {
-			return fmt.Errorf("invalid peer")
-		}
-		m.series[id] = &series{}
 	}
 	cert, err := tls.LoadX509KeyPair(filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem"))
 	if err != nil {
@@ -460,35 +356,25 @@ func run(dir string) error {
 	if !ca.AppendCertsFromPEM(caPEM) {
 		return fmt.Errorf("invalid mesh CA")
 	}
-	server := &tls.Config{Certificates: []tls.Certificate{cert}, ClientCAs: ca, ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13}
+	server := &tls.Config{Certificates: []tls.Certificate{cert}, ClientCAs: ca, ClientAuth: tls.RequireAndVerifyClientCert,
+		MinVersion: tls.VersionTLS13, NextProtos: []string{eventALPN}}
 	client := &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: ca, MinVersion: tls.VersionTLS13}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-	if m.cfg.Events != nil {
-		m.events, err = newEventService(dir, m.cfg, client)
-		if err != nil {
-			return err
-		}
-		defer m.events.close()
-		m.events.changed = m.publish
-		if len(m.events.receive) > 0 {
-			server.NextProtos = []string{eventALPN}
-		}
+	m, err := newMesh(dir, cfg, client)
+	if err != nil {
+		return err
 	}
-	// No kernel keepalive: the rhythm is the mesh's only detector.
-	plain, err := (&net.ListenConfig{KeepAlive: -1}).Listen(ctx, "tcp", m.cfg.Bind)
+	defer m.events.close()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	// No kernel keepalive: a route is found gone by the send that needs it.
+	plain, err := (&net.ListenConfig{KeepAlive: -1}).Listen(ctx, "tcp", cfg.Bind)
 	if err != nil {
 		return err
 	}
 	listener := tls.NewListener(plain, server)
 	defer listener.Close()
-	if m.events != nil {
-		if err := m.events.start(); err != nil {
-			return err
-		}
-	}
-	for id, address := range m.cfg.Peers {
-		go m.peer(ctx, id, address, client)
+	if err := m.events.start(); err != nil {
+		return err
 	}
 	go func() {
 		<-ctx.Done()
@@ -513,6 +399,7 @@ func run(dir string) error {
 		}
 	}()
 	defer func() { stop(); <-written }()
+	m.events.bind()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {

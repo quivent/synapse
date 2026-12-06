@@ -1,9 +1,9 @@
 package main
 
 import (
-	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -18,70 +18,104 @@ import (
 
 const testSource, testRecipient = "portico-test", "nautilus-test"
 
+// node is one mesh daemon on loopback, wired as run() wires it.
+type node struct {
+	m        *mesh
+	listener net.Listener
+	serving  sync.WaitGroup
+}
+
+func startNode(t *testing.T, dir string, cfg config, cert tls.Certificate, trust *x509.CertPool, listener net.Listener) *node {
+	t.Helper()
+	client := &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: trust, MinVersion: tls.VersionTLS13}
+	m, err := newMesh(dir, cfg, client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := &node{m: m, listener: listener}
+	n.accept(listener)
+	return n
+}
+
+func (n *node) accept(listener net.Listener) {
+	n.serving.Add(1)
+	go func() {
+		defer n.serving.Done()
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			n.serving.Add(1)
+			go func() { defer n.serving.Done(); n.m.serve(conn.(*tls.Conn)) }()
+		}
+	}()
+}
+
+// stop is the daemon exiting: its listener and every connection close.
+func (n *node) stop() {
+	n.listener.Close()
+	n.m.events.close()
+	n.serving.Wait()
+}
+
+func listen(t *testing.T, cert tls.Certificate, trust *x509.CertPool, address string) net.Listener {
+	t.Helper()
+	server := &tls.Config{Certificates: []tls.Certificate{cert}, ClientCAs: trust, ClientAuth: tls.RequireAndVerifyClientCert,
+		MinVersion: tls.VersionTLS13, NextProtos: []string{eventALPN}}
+	listener, err := tls.Listen("tcp", address, server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return listener
+}
+
 type pair struct {
 	sender, receiver *eventService
+	senderMesh       *mesh
 	digest           string
 	listeners        []net.Listener
 }
 
-// newPair starts a receiver on routes listeners and a sender whose first route is primary and, with alternate, the
-// second one. Without listen the primary address refuses connections.
+func (p *pair) peer() *eventPeer { return p.sender.peers[testRecipient] }
+
+// newPair starts a receiver reachable on one route, or two with alternate, and a sender that knows those routes.
 func newPair(t *testing.T, alternate bool) *pair {
 	t.Helper()
 	trust, certificates, err := previewLabCertificates(testSource, testRecipient)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dial := &tls.Config{RootCAs: trust, Certificates: []tls.Certificate{certificates[0]}, MinVersion: tls.VersionTLS13}
-	accept := &tls.Config{ClientCAs: trust, ClientAuth: tls.RequireAndVerifyClientCert,
-		Certificates: []tls.Certificate{certificates[1]}, MinVersion: tls.VersionTLS13, NextProtos: []string{eventALPN}}
 	dir := t.TempDir()
 	for _, name := range []string{"source", "receiver"} {
 		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
 			t.Fatal(err)
 		}
 	}
-	receiverConfig := config{ID: testRecipient, Peers: map[string]string{testSource: "127.0.0.1"},
-		Events: &eventConfig{ReceiveFrom: []string{testSource}}}
-	receiver, err := newEventService(filepath.Join(dir, "receiver"), receiverConfig, dial)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := &pair{receiver: receiver}
-	m := mesh{cfg: receiverConfig, events: receiver, heard: map[string][]string{}}
-	var serving sync.WaitGroup
-	routes := 1
+	p := &pair{}
+	p.listeners = append(p.listeners, listen(t, certificates[1], trust, "127.0.0.1:0"))
 	if alternate {
-		routes = 2
+		p.listeners = append(p.listeners, listen(t, certificates[1], trust, "127.0.0.1:0"))
 	}
-	for range routes {
-		listener, err := tls.Listen("tcp", "127.0.0.1:0", accept)
-		if err != nil {
-			t.Fatal(err)
-		}
-		p.listeners = append(p.listeners, listener)
-		serving.Add(1)
-		go func() {
-			defer serving.Done()
-			for {
-				conn, err := listener.Accept()
-				if err != nil {
-					return
-				}
-				serving.Add(1)
-				go func() { defer serving.Done(); m.serve(conn.(*tls.Conn)) }()
-			}
-		}()
+	// The receiver cannot reach the sender back (port 1), so only the sender's connections carry events here.
+	receiverConfig := config{ID: testRecipient, Peers: map[string]string{testSource: "127.0.0.1:1"},
+		Events: &eventConfig{ReceiveFrom: []string{testSource}}}
+	receiver := startNode(t, filepath.Join(dir, "receiver"), receiverConfig, certificates[1], trust, p.listeners[0])
+	if alternate {
+		receiver.accept(p.listeners[1])
 	}
+	p.receiver = receiver.m.events
 	senderConfig := config{ID: testSource, Peers: map[string]string{testRecipient: p.listeners[0].Addr().String()},
 		Events: &eventConfig{SendTo: []string{testRecipient}}}
 	if alternate {
 		senderConfig.Events.Alternates = map[string]string{testRecipient: p.listeners[1].Addr().String()}
 	}
-	p.sender, err = newEventService(filepath.Join(dir, "source"), senderConfig, dial)
+	client := &tls.Config{Certificates: []tls.Certificate{certificates[0]}, RootCAs: trust, MinVersion: tls.VersionTLS13}
+	p.senderMesh, err = newMesh(filepath.Join(dir, "source"), senderConfig, client)
 	if err != nil {
 		t.Fatal(err)
 	}
+	p.sender = p.senderMesh.events
 	artifact := []byte("artifact under test\n")
 	hash := sha256.Sum256(artifact)
 	p.digest = hex.EncodeToString(hash[:])
@@ -89,12 +123,11 @@ func newPair(t *testing.T, alternate bool) *pair {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
+		p.sender.close()
 		for _, listener := range p.listeners {
 			listener.Close()
 		}
-		p.sender.close()
-		receiver.close()
-		serving.Wait()
+		receiver.stop()
 	})
 	return p
 }
@@ -107,7 +140,7 @@ func newID() string {
 }
 
 func (p *pair) send(id string) submitResult {
-	return p.sender.send[testRecipient].request(p.sender, eventRequest{Kind: "artifact.verify", ID: id, Digest: p.digest})
+	return p.peer().request(eventRequest{Kind: "artifact.verify", ID: id, Digest: p.digest})
 }
 
 func observed(faults []routeFault) []string {
@@ -126,7 +159,18 @@ func dropFirst(service *eventService) {
 	}
 }
 
-func TestStampsSplitTheRoundTrip(t *testing.T) {
+// eventually waits for a condition in a test. The daemons never wait like this.
+func eventually(t *testing.T, what string, check func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if check() {
+			return
+		}
+	}
+	t.Fatalf("never observed: %s", what)
+}
+
+func TestARealEventClocksItself(t *testing.T) {
 	p := newPair(t, false)
 	reply := p.send(newID())
 	if reply.Result == nil || reply.Result.Disposition != "verified" || reply.Route != "primary" || len(reply.Faults) != 0 {
@@ -134,6 +178,11 @@ func TestStampsSplitTheRoundTrip(t *testing.T) {
 	}
 	if reply.Result.ResidenceUS <= 0 || reply.WireUS < 0 || reply.WireUS+reply.Result.ResidenceUS != reply.RequestUS {
 		t.Fatalf("stamps do not add up: %+v", reply)
+	}
+	// The run is the route's timing: no probe measured it.
+	links := p.senderMesh.local().Links
+	if len(links) != 1 || !links[0].Connected || links[0].Samples != 1 || links[0].P50 != reply.WireUS || links[0].LastRun == "" {
+		t.Fatalf("the run did not time the route: %+v", links)
 	}
 }
 
@@ -151,7 +200,6 @@ func TestAlternateRouteAndRepeatFaultsOnBothSides(t *testing.T) {
 	if p.receiver.status().Faults != 1 {
 		t.Fatalf("receiver did not record the repeat")
 	}
-	// The route that confirmed carries the next event, with no new faults.
 	next := p.send(newID())
 	if next.Route != "alternate" || next.Result == nil || next.Result.Repeat || len(next.Faults) != 0 {
 		t.Fatalf("unexpected next reply %+v", next)
@@ -173,56 +221,52 @@ func TestNoAlternateBreaksLoudlyUntilRestored(t *testing.T) {
 	if status := p.sender.status(); status.Broken[testRecipient] == "" {
 		t.Fatalf("status does not show the break: %+v", status)
 	}
-	peer := p.sender.send[testRecipient]
-	if peer.restore(p.sender, " ").Error != "evidence_required" {
+	if p.peer().restore(" ").Error != "evidence_required" {
 		t.Fatal("restored without evidence")
 	}
-	if restored := peer.restore(p.sender, "receiver reply path repaired"); restored.Error != "" {
+	if restored := p.peer().restore("receiver reply path repaired"); restored.Error != "" {
 		t.Fatalf("restore failed: %+v", restored)
 	}
-	if peer.restore(p.sender, "again").Error != "route_not_broken" {
+	if p.peer().restore("again").Error != "route_not_broken" {
 		t.Fatal("restored a route that was not broken")
 	}
-	// The same event again: the receiver acted once and answers with its receipt.
 	resent := p.send(id)
 	if resent.Result == nil || !resent.Result.Repeat {
 		t.Fatalf("expected the stored receipt, got %+v", resent)
 	}
 }
 
-func TestUnreachableIsCertainNotBroken(t *testing.T) {
+func TestGoneIsFoundJustInTime(t *testing.T) {
 	p := newPair(t, false)
 	p.listeners[0].Close()
+	if gone := p.senderMesh.gone(); len(gone) != 0 {
+		t.Fatalf("a route nobody used is not gone: %v", gone)
+	}
 	reply := p.send(newID())
 	if reply.Error != "peer_unavailable" || p.sender.status().Broken != nil {
 		t.Fatalf("an event that never left must not break the route: %+v", reply)
 	}
+	if gone := p.senderMesh.gone(); !slices.Equal(gone, []string{testRecipient}) {
+		t.Fatalf("the send found the route gone, but the mesh says %v", gone)
+	}
 }
 
-func TestClosedIdleConnectionIsReplacedWithoutAFault(t *testing.T) {
+func TestAClosedConnectionIsHeardAtOnce(t *testing.T) {
 	p := newPair(t, false)
 	if reply := p.send(newID()); reply.Result == nil {
 		t.Fatalf("first send failed: %+v", reply)
 	}
-	// The receiver notices the sender gone and closes its side between exchanges.
-	p.receiver.routeGone(testSource)
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		peer := p.sender.send[testRecipient]
-		peer.connMu.Lock()
-		conn := peer.conn
-		peer.connMu.Unlock()
-		if conn == nil || !idle(conn) || time.Now().After(deadline) {
-			break
-		}
-	}
+	// The receiver closes its side, as its exit would. The sender's reader hears it with nothing pending.
+	p.receiver.closeInbound(testSource)
+	eventually(t, "the route found gone", func() bool { return slices.Equal(p.senderMesh.gone(), []string{testRecipient}) })
+	// The next event connects again, cleanly, and the route is up.
 	reply := p.send(newID())
-	if reply.Result == nil || reply.Result.Repeat || len(reply.Faults) != 0 {
+	if reply.Result == nil || reply.Result.Repeat || len(reply.Faults) != 0 || len(p.senderMesh.gone()) != 0 {
 		t.Fatalf("expected a clean send on a fresh connection, got %+v", reply)
 	}
 }
 
-func TestRouteGoneEndsTheExchangeNow(t *testing.T) {
+func TestReceiverGoneMidExchangeEndsItAtOnce(t *testing.T) {
 	p := newPair(t, true)
 	held, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
@@ -239,129 +283,10 @@ func TestRouteGoneEndsTheExchangeNow(t *testing.T) {
 	done := make(chan submitResult)
 	go func() { done <- p.send(newID()) }()
 	<-held
-	// The probe loop notices the primary route gone.
-	p.sender.routeGone(testRecipient)
+	p.receiver.closeInbound(testSource)
 	reply := <-done
 	if reply.Result == nil || reply.Route != "alternate" || !reply.Result.Repeat {
 		t.Fatalf("expected the alternate route to confirm, got %+v", reply)
-	}
-}
-
-// node is a mesh node on loopback with a fast declared rhythm.
-type node struct {
-	m        *mesh
-	listener net.Listener
-	cancel   context.CancelFunc
-	done     sync.WaitGroup
-	conns    sync.Map
-}
-
-func meshNodes(t *testing.T, names ...string) map[string]*node {
-	t.Helper()
-	trust, certificates, err := previewLabCertificates(names...)
-	if err != nil {
-		t.Fatal(err)
-	}
-	nodes := map[string]*node{}
-	for i, name := range names {
-		server := &tls.Config{Certificates: []tls.Certificate{certificates[i]}, ClientCAs: trust,
-			ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13}
-		listener, err := tls.Listen("tcp", "127.0.0.1:0", server)
-		if err != nil {
-			t.Fatal(err)
-		}
-		nodes[name] = &node{listener: listener}
-	}
-	for i, name := range names {
-		n := nodes[name]
-		cfg := config{ID: name, Peers: map[string]string{}, Collector: true, Rhythm: rhythm{SlotMS: 20, MissedSlots: 3}}
-		for _, peer := range names {
-			if peer != name {
-				cfg.Peers[peer] = nodes[peer].listener.Addr().String()
-			}
-		}
-		n.m = &mesh{cfg: cfg, series: map[string]*series{}, observed: map[string]observation{}, heard: map[string][]string{},
-			changed: make(chan struct{}, 1)}
-		for peer := range cfg.Peers {
-			n.m.series[peer] = &series{}
-		}
-		client := &tls.Config{Certificates: []tls.Certificate{certificates[i]}, RootCAs: trust, MinVersion: tls.VersionTLS13}
-		ctx, cancel := context.WithCancel(context.Background())
-		n.cancel = cancel
-		n.done.Add(1)
-		go func() {
-			defer n.done.Done()
-			for {
-				conn, err := n.listener.Accept()
-				if err != nil {
-					return
-				}
-				n.conns.Store(conn, true)
-				n.done.Add(1)
-				go func() { defer n.done.Done(); n.m.serve(conn.(*tls.Conn)); n.conns.Delete(conn) }()
-			}
-		}()
-		for peer, address := range cfg.Peers {
-			n.done.Add(1)
-			go func() { defer n.done.Done(); n.m.peer(ctx, peer, address, client) }()
-		}
-	}
-	t.Cleanup(func() {
-		for _, n := range nodes {
-			n.stop()
-		}
-	})
-	return nodes
-}
-
-func (n *node) stop() {
-	n.cancel()
-	n.listener.Close()
-	n.conns.Range(func(conn, _ any) bool { conn.(net.Conn).Close(); return true })
-	n.done.Wait()
-}
-
-func eventually(t *testing.T, what string, check func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
-		if check() {
-			return
-		}
-	}
-	t.Fatalf("never observed: %s", what)
-}
-
-func TestFirstNoticerBroadcastsRouteGone(t *testing.T) {
-	nodes := meshNodes(t, "alpha", "bravo", "charlie")
-	eventually(t, "every route up", func() bool {
-		for _, n := range nodes {
-			n.m.mu.Lock()
-			for _, s := range n.m.series {
-				if !s.up {
-					n.m.mu.Unlock()
-					return false
-				}
-			}
-			n.m.mu.Unlock()
-		}
-		return true
-	})
-	nodes["bravo"].stop()
-	eventually(t, "alpha sees bravo gone", func() bool { return slices.Equal(nodes["alpha"].m.gone(), []string{"bravo"}) })
-	eventually(t, "alpha hears charlie report bravo gone", func() bool {
-		nodes["alpha"].m.mu.Lock()
-		defer nodes["alpha"].m.mu.Unlock()
-		return slices.Equal(nodes["alpha"].m.heard["charlie"], []string{"bravo"})
-	})
-	path := filepath.Join(t.TempDir(), "status.json")
-	if err := nodes["alpha"].m.snapshot(path); err != nil {
-		t.Fatal(err)
-	}
-	data, _ := os.ReadFile(path)
-	for _, want := range []string{`"gone":{"bravo":["alpha","charlie"]}`, `"rhythm":{"slot_ms":20,"missed_slots":3}`} {
-		if !strings.Contains(string(data), want) {
-			t.Fatalf("status %s lacks %s", data, want)
-		}
 	}
 }
 
@@ -373,41 +298,140 @@ func TestArtifactAboveTheCeilingIsRefused(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(p.receiver.receipts, "..", "artifacts", digest), large, 0600); err != nil {
 		t.Fatal(err)
 	}
-	reply := p.sender.send[testRecipient].request(p.sender, eventRequest{Kind: "artifact.verify", ID: newID(), Digest: digest})
+	reply := p.peer().request(eventRequest{Kind: "artifact.verify", ID: newID(), Digest: digest})
 	if reply.Result == nil || reply.Result.Disposition != "refused" {
 		t.Fatalf("expected the oversized artifact refused, got %+v", reply)
 	}
 }
 
-func TestStatusIsPublishedOnEventsOnly(t *testing.T) {
-	nodes := meshNodes(t, "alpha", "bravo")
-	alpha := nodes["alpha"].m
-	published := func() bool {
-		select {
-		case <-alpha.changed:
-			return true
-		default:
-			return false
+// testMesh is several daemons on loopback, each bound to the others as run() binds them.
+type testMesh struct {
+	t       *testing.T
+	trust   *x509.CertPool
+	certs   map[string]tls.Certificate
+	address map[string]string
+	nodes   map[string]*node
+	dir     string
+}
+
+func newTestMesh(t *testing.T, names ...string) *testMesh {
+	trust, certificates, err := previewLabCertificates(names...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm := &testMesh{t: t, trust: trust, certs: map[string]tls.Certificate{}, address: map[string]string{},
+		nodes: map[string]*node{}, dir: t.TempDir()}
+	listeners := map[string]net.Listener{}
+	for i, name := range names {
+		tm.certs[name] = certificates[i]
+		listeners[name] = listen(t, certificates[i], trust, "127.0.0.1:0")
+		tm.address[name] = listeners[name].Addr().String()
+	}
+	for _, name := range names {
+		tm.start(name, listeners[name])
+	}
+	t.Cleanup(func() {
+		for _, n := range tm.nodes {
+			n.stop()
+		}
+	})
+	return tm
+}
+
+func (tm *testMesh) start(name string, listener net.Listener) {
+	cfg := config{ID: name, Peers: map[string]string{}}
+	for peer, address := range tm.address {
+		if peer != name {
+			cfg.Peers[peer] = address
 		}
 	}
-	eventually(t, "bravo up", func() bool {
-		alpha.mu.Lock()
-		defer alpha.mu.Unlock()
-		return alpha.series["bravo"].up
+	dir := filepath.Join(tm.dir, name)
+	os.Mkdir(dir, 0700)
+	n := startNode(tm.t, dir, cfg, tm.certs[name], tm.trust, listener)
+	tm.nodes[name] = n
+	n.m.events.bind()
+}
+
+func (tm *testMesh) allUp() bool {
+	for _, n := range tm.nodes {
+		for _, l := range n.m.local().Links {
+			if !l.Connected {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (tm *testMesh) heard(at, reporter string) []string {
+	m := tm.nodes[at].m
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var routes []string
+	for route := range m.heard[reporter] {
+		routes = append(routes, route)
+	}
+	slices.Sort(routes)
+	return routes
+}
+
+func TestRouteGoneIsBroadcastAndAReturnIsAnEvent(t *testing.T) {
+	tm := newTestMesh(t, "alpha", "bravo", "charlie")
+	eventually(t, "every node bound to every peer", tm.allUp)
+
+	tm.nodes["bravo"].stop()
+	eventually(t, "alpha and charlie find bravo gone", func() bool {
+		return slices.Equal(tm.nodes["alpha"].m.gone(), []string{"bravo"}) && slices.Equal(tm.nodes["charlie"].m.gone(), []string{"bravo"})
 	})
-	// A collection round completes once every connected peer has reported.
-	for published() {
+	eventually(t, "alpha hears it from charlie", func() bool { return slices.Equal(tm.heard("alpha", "charlie"), []string{"bravo"}) })
+	path := filepath.Join(t.TempDir(), "status.json")
+	if err := tm.nodes["alpha"].m.snapshot(path); err != nil {
+		t.Fatal(err)
 	}
-	eventually(t, "a collection round", published)
-	for published() {
+	if data, _ := os.ReadFile(path); !strings.Contains(string(data), `"gone":{"bravo":["alpha","charlie"]}`) {
+		t.Fatalf("status %s lacks the shared view", data)
 	}
-	nodes["bravo"].stop()
-	eventually(t, "the route going publishes", published)
-	for published() {
+
+	// Bravo starts again. Its connecting to the others is the event that brings the route back; nobody polled for it.
+	tm.start("bravo", listen(t, tm.certs["bravo"], tm.trust, tm.address["bravo"]))
+	eventually(t, "every route up again", tm.allUp)
+	eventually(t, "alpha hears charlie's route is back", func() bool { return len(tm.heard("alpha", "charlie")) == 0 })
+}
+
+func TestNothingMovesWithoutAnEvent(t *testing.T) {
+	tm := newTestMesh(t, "alpha", "bravo")
+	eventually(t, "bound", tm.allUp)
+	alpha := tm.nodes["alpha"].m
+	same := func(a, b report) bool {
+		return slices.EqualFunc(a.Links, b.Links, func(x, y link) bool { return x == y })
 	}
-	// With bravo gone nothing changes: no further snapshot is asked for.
-	time.Sleep(10 * time.Duration(alpha.cfg.Rhythm.SlotMS) * time.Millisecond)
-	if published() {
-		t.Fatal("status published without an event")
+	eventually(t, "the binding notices settle", func() bool {
+		before := alpha.local()
+		time.Sleep(50 * time.Millisecond)
+		return same(before, alpha.local())
+	})
+	select {
+	case <-alpha.changed:
+	default:
+	}
+	before := alpha.local()
+	time.Sleep(500 * time.Millisecond)
+	select {
+	case <-alpha.changed:
+		t.Fatal("status changed with no event")
+	default:
+	}
+	if after := alpha.local(); !same(before, after) {
+		t.Fatalf("the mesh measured something nobody sent: %+v -> %+v", before, after)
+	}
+}
+
+func TestActionsNeedTheAllowlistNoticesDoNot(t *testing.T) {
+	tm := newTestMesh(t, "alpha", "bravo")
+	eventually(t, "bound", tm.allUp)
+	reply := tm.nodes["alpha"].m.events.peers["bravo"].request(eventRequest{Kind: "artifact.verify", ID: newID(),
+		Digest: strings.Repeat("0", 64)})
+	if reply.Result == nil || reply.Result.Disposition != "not_allowed" {
+		t.Fatalf("bravo acted for a peer it does not receive from: %+v", reply)
 	}
 }
