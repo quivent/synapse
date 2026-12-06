@@ -1,0 +1,28 @@
+__pycache__/
+.pytest_cache/
+
+build/
+dist/
+*.egg-info/
+.venv/
+
+# Separate legacy hosted checkout
+site/
+
+# Local credentials, runtime state, and trial output
+.env
+.env.*
+!.env.example
+.DS_Store
+runtime/
+dots-launcher.json
+dots-launches.jsonl
+FIRST-RESULT.md
+dots-trials.md
+
+# Host-local Xcode caches and compiler crash output; retain iOS sources.
+/ios/DerivedDataCodexBridge/
+/ios/DerivedDataDevice/
+/nuitka-crash-report.xml
+
+/vision/node_modules/
