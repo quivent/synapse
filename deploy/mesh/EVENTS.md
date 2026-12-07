@@ -78,6 +78,11 @@ is gone. A session that is idle, active or not loaded holds the role; one waitin
   member's daemon resumes the session, takes the role again, and types nothing into the session.
 - When a wakeable endpoint's session takes an event its keeper sent, the daemon sends the keeper an `event_created`
   observation `{"handed": id, "turn": turn}`.
+- A keeper's message for the session (Velvet's private chat) may be longer than one event: it goes as parts
+  `{"message": key, "part": i, "parts": n, "text": chunk}` with IDs `message:<key>:<i>`. The daemon hands the whole text
+  in as one turn when the last part is here. When that turn ends, its final answer goes back to the keeper as its own
+  events `{"answered": id, "status": "answered"|"interrupted", "turn": turn, "part": i, "parts": n, "text": chunk}`:
+  answered only when the turn completed with that message as its one input and exactly one final answer.
 
 A daemon re-sends an event whose recipient answered `no_crew_daemon` only on an event that says it may be back: the mesh
 reporting a route up or gone (a change in `status.json`'s links, not every rewrite: each stamped run rewrites it), or
