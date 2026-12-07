@@ -43,7 +43,7 @@ The receiver verifies the content and stores the correlated action result under 
 
 ## Crew events, direct
 
-Crew daemons talk to each other directly (`crew.event-system/1`), and the mesh carries them. A node runs one or more crew daemons, each serving one or more exact endpoints (crew, session, account). A crew daemon hands a Weave frame to its local mesh node through the control socket; the mesh carries it to the node named by the frame's recipient server, which hands it to the daemon serving the recipient endpoint over that endpoint's Unix socket. The daemon's `accept()` is the receipt and returns on the same link. Each call is one attempt on one route (`"route": "primary"` or `"alternate"`); Weave's outbox owns what happens next. A copy of every frame a daemon sends goes to the declared log holder (`crew.log`), which appends it once per event ID with fsync and acknowledges the commit. Delivery never waits on logging.
+Crew daemons talk to each other directly (`crew.event-system/1`), and the mesh carries them. A node runs one or more crew daemons, each serving one or more exact endpoints (crew, session, account). A crew daemon hands a Weave frame to its local mesh node through the control socket; the mesh carries it to the node named by the frame's recipient server, which hands it to the daemon serving the recipient endpoint over that endpoint's Unix socket. The daemon's `accept()` is the receipt and returns on the same link. Each call is one attempt on one route (`"route": "primary"` or `"alternate"`); Weave's outbox owns what happens next. Every frame a daemon sends is also logged at the declared log holder (`crew.log`), which appends it once per event ID with fsync and acknowledges the commit. Delivery never waits on logging.
 
 ```json
 "crew": {"daemons": "/var/lib/crew/mesh", "registry": "/etc/relay-mesh/crew-registry.json", "log_holder": "<node>"}
@@ -122,4 +122,4 @@ Connections in their TLS handshake have no deadline. A declared capacity of 64 b
 
 ## Exercise
 
-Run the isolated verification-to-preview exercise with `GO111MODULE=off go run ./deploy/mesh -preview-lab`. It uses a temporary CA, a primary and an alternate loopback route, and a fixed sample artifact. Add `-lab-recover` to close the primary route after the receiver commits, removing the receiver’s copy of the artifact at the same moment: the alternate route can only pass on the stored receipt. The Network page’s **Verification to preview** panel uses those same two paths.
+Run the isolated verification-to-preview exercise with `GO111MODULE=off go run ./deploy/mesh -preview-lab`. It uses a temporary CA, a primary and an alternate loopback route, and a fixed sample artifact. Add `-lab-recover` to close the primary route after the receiver commits, removing the receiver’s stored artifact at the same moment: the alternate route can only pass on the stored receipt. The Network page’s **Verification to preview** panel uses those same two paths.
