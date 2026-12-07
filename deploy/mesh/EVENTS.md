@@ -51,6 +51,38 @@ Crew daemons talk to each other directly (`crew.event-system/1`), and the mesh c
 
 The log holder adds `"log_file": "crew-log.jsonl"`. The registry lists the kinds registered in Weave's catalog (`python3 tools/crew/mesh_transport.py registry` in Weave); the mesh refuses any other kind, and any frame over the registry's size. The mesh vouches only for servers: a frame's sender server must be the node that carried it, and its recipient server the node it reached. Crew, session and account remain Weave's to check. Each daemon binds one socket per endpoint it serves in the `daemons` directory, named by the first 32 hex digits of SHA-256 over crew, session and account separated by NUL (Weave's `inbox_path`). A socket that exists is a daemon that is present; no registry is kept. An endpoint with no socket answers `no_crew_daemon`: the event certainly did not arrive and stays pending until its daemon appears. Keep the directory path short: Unix socket paths are limited to about 100 bytes.
 
+## Wakeable endpoints and roles that must be held
+
+A member daemon hands an event to its session only when the session is loaded and idle; an unloaded session is not
+woken. An endpoint registered as wakeable is different: an event for it whose session is not loaded makes its daemon
+resume the registered thread (`thread/resume`), and the session's resumed status lets the event go in. Only members of
+a role are wakeable; every other member keeps the never-wake behaviour. The connector declares them in its `mesh`
+configuration:
+
+```json
+"roles": {"velvet-task-master": {"keeper": "127.0.0.1:49863", "keeperCrew": "velvet",
+                                 "members": ["velvet-task-master-secondary", "velvet-task-master-backup-1"]}}
+```
+
+A role must always have at least one present, wakeable holder (Jay, 2026-12-07: "There always must be a wakeable task
+master, and the event system must enforce this"). Weave's `role_keeper.py` enforces it. The role's keeper (for Velvet's
+Task Master, the Velvet daemon) holds one connection per member daemon (`POST /api/roles/hold`, a JSON-lines stream,
+here through the mesh forward to Velvet). The connection is the presence: it opens when the daemon can wake the session
+(its Codex daemon is reachable) and carries the session's status as Codex reports it; its close is the moment the member
+is gone. A session that is idle, active or not loaded holds the role; one waiting on an approval or a question does not.
+
+- Refused: a member leaving the role (`crew_event.py leave CREW`) or being unregistered while it is the last holder.
+  The keeper answers `RoleRefused` and records the refusal.
+- The moment the last holder is lost, the keeper writes the role's state (`role.json` beside the keeper's state; Velvet
+  shows it as Task Master coverage) and sends every registered member an `event_created` wake on `role/<role>`. The
+  member's daemon resumes the session, takes the role again, and types nothing into the session.
+- When a wakeable endpoint's session takes an event its keeper sent, the daemon sends the keeper an `event_created`
+  observation `{"handed": id, "turn": turn}`.
+
+A daemon re-sends an event whose recipient answered `no_crew_daemon` only on an event that says it may be back: the mesh
+reporting a route up or gone (a change in `status.json`'s links, not every rewrite: each stamped run rewrites it), or
+`retry()` (a role member's hold arriving). Otherwise an absent recipient on a live node would make its sender loop.
+
 ## Roles, not hosts
 
 A daemon reaches another machine's service by the role that machine holds, through the mesh, never by host name or address. The role is the mesh name (`edge-node-arm` is the Miami server's role, held by Felix since 2026-12-06); when the role moves, the new holder joins under that name and announces its address, and nothing on the callers changes. The first such service is the crew register (`crew-register`, FMVision `tools/crew/crew_register_service.py`): a publisher follower holds its stream and is sent the roster and its grant on every change. A daemon that cannot do its job writes that state the moment it changes, where the operator's app shows it.
