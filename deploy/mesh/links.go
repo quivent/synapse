@@ -128,11 +128,29 @@ func (peer *eventPeer) link(route int) (*eventLink, error) {
 	close(pending.done)
 	if pending.link != nil {
 		go pending.link.read()
+		peer.linkedUp(route)
 		if peer.service.linked != nil {
 			peer.service.linked(peer.to, true)
 		}
 	}
 	return pending.link, pending.err
+}
+
+// linkedUp is the event that follows a broken route: a fresh link to the peer is its route back, so the broken mark
+// clears with that link as the evidence, and senders send the same event IDs again (the receiver answers a repeat
+// with its receipt). Events trigger next events; an operator restore stays for a route that returns some other way.
+func (peer *eventPeer) linkedUp(route int) {
+	peer.mu.Lock()
+	broken := peer.broken
+	peer.broken = ""
+	peer.mu.Unlock()
+	if broken == "" {
+		return
+	}
+	peer.service.fault("", "restored: route "+routeName(route)+" linked again after: "+broken, peer.to, routeName(route))
+	if peer.service.changed != nil {
+		peer.service.changed()
+	}
 }
 
 // adopt makes a connection the peer opened to us (reverseALPN) this node's link to it, and reads it until it ends.
@@ -150,6 +168,7 @@ func (peer *eventPeer) adopt(conn *tls.Conn) {
 	if previous != nil {
 		previous.end()
 	}
+	peer.linkedUp(0)
 	if peer.service.linked != nil {
 		peer.service.linked(peer.to, true)
 	}

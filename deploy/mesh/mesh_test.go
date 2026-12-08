@@ -240,6 +240,27 @@ func TestNoAlternateBreaksLoudlyUntilRestored(t *testing.T) {
 	}
 }
 
+func TestABrokenRouteClearsWhenAFreshLinkComesUp(t *testing.T) {
+	// Events trigger next events: the route's return (a fresh link) is the event after the break; no operator step.
+	p := newPair(t, false)
+	dropFirst(p.receiver)
+	id := newID()
+	if reply := p.send(id); reply.Error != "route_broken" {
+		t.Fatalf("expected a broken route, got %+v", reply)
+	}
+	p.peer().endLink(0)
+	if _, err := p.peer().link(0); err != nil {
+		t.Fatalf("the route did not link again: %v", err)
+	}
+	if status := p.sender.status(); status.Broken[testRecipient] != "" {
+		t.Fatalf("a fresh link left the route broken: %+v", status)
+	}
+	resent := p.send(id)
+	if resent.Result == nil || !resent.Result.Repeat {
+		t.Fatalf("expected the receiver's stored receipt for the same ID, got %+v", resent)
+	}
+}
+
 func TestGoneIsFoundJustInTime(t *testing.T) {
 	p := newPair(t, false)
 	p.listeners[0].Close()

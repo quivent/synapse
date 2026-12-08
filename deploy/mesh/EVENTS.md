@@ -117,13 +117,13 @@ The daemon that finds a route gone, or up again, tells every other peer as a not
 
 An exchange that ends without a reply after the event was sent is an unknown outcome. The sender records an `unknown-send` fault and sends the same event once over the alternate route. The receiver acts on an event ID once. A repeat gets the stored receipt with `"repeat": true`, and the receiver records a `repeat:artifact.verify` fault naming the sender. The sender records `repeat:artifact.result` naming the receiver and the route. A repeat should not happen, so these faults are what a routing check reads. The route that confirmed carries the next event.
 
-If no route confirms an event that was sent, the destination is broken. It refuses further events with `route_broken` until an operator restores it with evidence of the repair. Send the same event ID again afterwards; the receiver answers with its receipt if it already acted.
+If no route confirms an event that was sent, the destination is broken. Events trigger next events (Jay, 2026-12-08): the breakage is itself an event, and the route's return is the next one. When the mesh reports the destination's route up again, the sender sends the same event ID again, with that link report as the evidence; the receiver acts on each ID once and answers a repeat with its receipt. An operator restore stays available for a route that returns without a link change.
 
 ```sh
 /tmp/relay-mesh -config-dir /var/lib/relay-mesh -route-restore worker -evidence "Reply path through the Miami switch repaired"
 ```
 
-An event that never left (every route refused the connect) is certain, not broken: the command reports `peer_unavailable`.
+An event that never left (every route refused the connect) is certain, not broken: the command reports `peer_unavailable`. The same holds before the mesh: a daemon that cannot reach its own node's control socket (the mesh stopped or restarting) has handed nothing over, so the event stays pending for the route's return; it is not unknown.
 
 Faults are appended to `event-faults.jsonl` in the configuration directory. `status.json` carries their count and any broken destinations under `events`.
 
