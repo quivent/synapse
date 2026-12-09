@@ -17,6 +17,13 @@ import (
 // its own protocol name, so the kernel's flow control and one-try rule apply to it directly. When the mesh finds a
 // peer gone, every stream with that peer closes at that moment, on both sides: the daemon on top learns from the
 // event, and reconnects when the route is back.
+//
+// A stream's own end is an event on the held link too. The dialing node names each stream; when the serving node's
+// side of it ends, for any reason, it tells the dialer on the link the two already hold ("ended"), and the dialer
+// closes its side. A stream that only the serving side writes to (an event stream) is otherwise never found gone by
+// the dialer: no send of its own finds the route, and a network that drops an idle flow sends no reset. 2026-12-09:
+// cobalt's side of push → sync's stream ended at the first push after a quiet spell; jay-mac's side stayed open, and
+// sync heard no push for two hours.
 
 const (
 	streamALPN     = "relay-mesh-stream/1"
@@ -41,6 +48,7 @@ type forwarder struct {
 	slots     chan struct{}
 	mu        sync.Mutex
 	streams   map[string]map[net.Conn]struct{} // peer -> open connections, both ends
+	dialed    map[string][]net.Conn            // peer + "/" + stream -> the connections of a stream this node opened
 	listeners []net.Listener
 	closed    bool
 }
@@ -56,7 +64,7 @@ func loopback(address string) bool {
 
 func newForwarder(m *mesh, cfg config) (*forwarder, error) {
 	f := &forwarder{m: m, services: map[string]serviceConfig{}, slots: make(chan struct{}, streamCapacity),
-		streams: map[string]map[net.Conn]struct{}{}}
+		streams: map[string]map[net.Conn]struct{}{}, dialed: map[string][]net.Conn{}}
 	for name, service := range cfg.Services {
 		if !nodeName.MatchString(name) || !loopback(service.Address) {
 			return nil, fmt.Errorf("service %q must name a loopback address", name)
@@ -76,7 +84,21 @@ func newForwarder(m *mesh, cfg config) (*forwarder, error) {
 		}
 		f.forwards = append(f.forwards, forward)
 	}
+	if m.events != nil {
+		m.events.ended = f.ended
+	}
 	return f, nil
+}
+
+// ended is a peer telling this node that a stream it served for us has ended on its side: ours closes now.
+func (f *forwarder) ended(peer, stream string) {
+	f.mu.Lock()
+	conns := f.dialed[peer+"/"+stream]
+	delete(f.dialed, peer+"/"+stream)
+	f.mu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
 }
 
 func (f *forwarder) track(peer string, conns ...net.Conn) bool {
@@ -193,7 +215,8 @@ func (f *forwarder) carry(local net.Conn, forward forwardConfig) {
 		peer.unreachable() // found just in time: no route to the peer
 		return
 	}
-	header, _ := json.Marshal(map[string]string{"service": forward.Service})
+	stream := newEventID()
+	header, _ := json.Marshal(map[string]string{"service": forward.Service, "stream": stream})
 	if _, err := remote.Write(append(header, '\n')); err != nil {
 		local.Close()
 		remote.Close()
@@ -205,6 +228,14 @@ func (f *forwarder) carry(local net.Conn, forward forwardConfig) {
 		return
 	}
 	defer f.untrack(forward.Peer, local, remote)
+	f.mu.Lock()
+	f.dialed[forward.Peer+"/"+stream] = []net.Conn{local, remote}
+	f.mu.Unlock()
+	defer func() {
+		f.mu.Lock()
+		delete(f.dialed, forward.Peer+"/"+stream)
+		f.mu.Unlock()
+	}()
 	splice(remote, remote, local)
 }
 
@@ -221,6 +252,7 @@ func (f *forwarder) serve(conn *tls.Conn, from string) {
 	}
 	var header struct {
 		Service string `json:"service"`
+		Stream  string `json:"stream"` // named by a dialer that hears "ended"; absent from older dialers
 	}
 	if json.Unmarshal(line, &header) != nil {
 		return
@@ -239,6 +271,12 @@ func (f *forwarder) serve(conn *tls.Conn, from string) {
 	}
 	defer f.untrack(from, conn, local)
 	splice(reader, conn, local)
+	// Its end is told to the dialer on the held link, which a dropped flow does not stop.
+	if eventID.MatchString(header.Stream) {
+		if peer := f.m.events.peer(from); peer != nil {
+			go peer.notify(notice{State: "ended", Route: f.m.events.id, Stream: header.Stream})
+		}
+	}
 }
 
 func contains(list []string, value string) bool {

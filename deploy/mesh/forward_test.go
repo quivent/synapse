@@ -140,3 +140,76 @@ func TestServicesAndForwardsMayNameMembersLearnedLater(t *testing.T) {
 		t.Fatalf("a learned member must be nameable: %v", err)
 	}
 }
+
+// The serving node's end of a stream reaches the dialer on the held link, even when the stream's own flow carries
+// nothing back (a network that drops an idle flow sends no reset): the dialer closes its side when told.
+func TestServedStreamEndIsToldOnTheHeldLink(t *testing.T) {
+	alpha, bravo, local := forwardPair(t, "echo", nil)
+	conn, err := net.Dial("tcp", local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.Write([]byte("ping"))
+	if _, err := io.ReadFull(conn, make([]byte, 4)); err != nil {
+		t.Fatal(err)
+	}
+	var stream string
+	eventually(t, "the stream named", func() bool {
+		alpha.m.forward.mu.Lock()
+		defer alpha.m.forward.mu.Unlock()
+		for key := range alpha.m.forward.dialed {
+			stream = key[len("bravo/"):]
+		}
+		return stream != ""
+	})
+	// Bravo tells alpha its side ended; nothing arrives on the stream itself.
+	started := time.Now()
+	if !bravo.m.events.peer("alpha").notify(notice{State: "ended", Route: "bravo", Stream: stream}) {
+		t.Fatal("the notice did not arrive")
+	}
+	if n, err := conn.Read(make([]byte, 8)); n != 0 || err == nil {
+		t.Fatalf("stream still open after its end was told: %d bytes, %v", n, err)
+	}
+	if waited := time.Since(started); waited > time.Second {
+		t.Fatalf("the close took %v", waited)
+	}
+}
+
+// Every stream a node serves tells its dialer when it ends, by the name the dialer gave it.
+func TestServingNodeTellsTheEnd(t *testing.T) {
+	alpha, _, local := forwardPair(t, "echo", nil)
+	heard := make(chan string, 4)
+	told := alpha.m.events.ended
+	alpha.m.events.ended = func(from, stream string) { heard <- from + "/" + stream; told(from, stream) }
+	conn, err := net.Dial("tcp", local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Write([]byte("ping"))
+	conn.(*net.TCPConn).CloseWrite()
+	io.ReadAll(conn)
+	conn.Close()
+	select {
+	case got := <-heard:
+		if len(got) <= len("bravo/") || got[:len("bravo/")] != "bravo/" || !eventID.MatchString(got[len("bravo/"):]) {
+			t.Fatalf("heard %q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the serving node did not tell the end")
+	}
+}
+
+func TestEndedNoticeIsValidatedLikeAnyOther(t *testing.T) {
+	ok := eventRequest{Kind: "route.notice", ID: newEventID(), Notice: &notice{State: "ended", Route: "bravo", Stream: newEventID()}}
+	if !ok.valid() {
+		t.Fatal("a well-formed ended notice was refused")
+	}
+	for _, n := range []notice{{State: "ended", Route: "bravo"}, {State: "ended", Route: "bravo", Stream: "x"},
+		{State: "gone", Route: "bravo", Stream: newEventID()}} {
+		n := n
+		if (eventRequest{Kind: "route.notice", ID: newEventID(), Notice: &n}).valid() {
+			t.Fatalf("accepted %+v", n)
+		}
+	}
+}

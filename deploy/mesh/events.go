@@ -62,6 +62,8 @@ type notice struct {
 	Report *report `json:"report,omitempty"`
 	// joined: where members reach the node; empty when it connects out only and is reached on its own connections.
 	Address string `json:"address,omitempty"`
+	// ended: a forwarded stream this node served for the receiver has ended here (forward.go). Route names the sender.
+	Stream string `json:"stream,omitempty"`
 }
 
 type eventRequest struct {
@@ -86,7 +88,13 @@ func (event eventRequest) valid() bool {
 		return len(event.Frame) > 0 && event.Digest == "" && event.Notice == nil
 	case "route.notice":
 		n := event.Notice
-		return n != nil && (n.State == "gone" || n.State == "up" || n.State == "joined") && nodeName.MatchString(n.Route) && event.Digest == ""
+		if n == nil || !nodeName.MatchString(n.Route) || event.Digest != "" {
+			return false
+		}
+		if n.State == "ended" {
+			return eventID.MatchString(n.Stream)
+		}
+		return (n.State == "gone" || n.State == "up" || n.State == "joined") && n.Stream == ""
 	}
 	return false
 }
@@ -142,6 +150,7 @@ type meshEvents struct {
 	noticed func(from string, n notice)                           // a peer told us what it found
 	joined  func(from string, n notice)                           // a node joined the mesh
 	arrived func(from string)                                     // a peer connected to us
+	ended   func(from, stream string)                             // a peer ended a stream it served for us
 	report  func() report                                         // this node's links, for notices
 }
 
@@ -551,6 +560,10 @@ func (service *eventService) serve(conn net.Conn, from string) {
 			if request.Notice.State == "joined" {
 				if service.joined != nil {
 					service.joined(from, *request.Notice)
+				}
+			} else if request.Notice.State == "ended" {
+				if service.ended != nil {
+					service.ended(from, request.Notice.Stream)
 				}
 			} else if service.noticed != nil {
 				service.noticed(from, *request.Notice)
