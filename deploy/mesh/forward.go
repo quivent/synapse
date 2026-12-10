@@ -27,7 +27,7 @@ import (
 
 const (
 	streamALPN     = "relay-mesh-stream/1"
-	streamCapacity = 64 // open forwarded connections per node, declared
+	streamCapacity = 512 // open forwarded connections per node, declared
 )
 
 type serviceConfig struct {
