@@ -7,8 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
+	"os/exec"
+	"strings"
 	"sync"
+	"time"
 )
 
 // Forwarding carries a daemon's own connection over the mesh, so fleet daemons reach each other's services through
@@ -25,10 +29,23 @@ import (
 // cobalt's side of push → sync's stream ended at the first push after a quiet spell; jay-mac's side stayed open, and
 // sync heard no push for two hours.
 
+// A node whose forwarded connections are all held refuses the next one: the process stays alive, and every forward
+// on it is reset. That is an event, heard at the refusal that finds it full (never by a probe): it is logged, recorded
+// as a route fault, published in status.json (forward.full_since, forward.refused), and handed to the declared
+// hearer (forward.heard, a command run once per full spell with the event as JSON in place of "{event}"). The first
+// release after it is the event that the node has room again. 2026-12-11: jay-mac's forwards were all refused for
+// half an hour (08:50-09:19 UTC) and nothing said so; streams whose readers had left were still held.
+
 const (
 	streamALPN     = "relay-mesh-stream/1"
-	streamCapacity = 512 // open forwarded connections per node, declared
+	streamCapacity = 512 // open forwarded connections per node, declared; forward.capacity overrides it
 )
+
+// forwardOptions is the node's declaration about its forwarded connections (config "forward").
+type forwardOptions struct {
+	Capacity int      `json:"capacity,omitempty"`
+	Heard    []string `json:"heard,omitempty"` // the command that hears a full node: argv, "{event}" replaced
+}
 
 type serviceConfig struct {
 	Address string   `json:"address"`         // a loopback address on this node
@@ -51,6 +68,10 @@ type forwarder struct {
 	dialed    map[string][]net.Conn            // peer + "/" + stream -> the connections of a stream this node opened
 	listeners []net.Listener
 	closed    bool
+	capacity  int
+	heard     []string
+	fullSince time.Time // zero while there is room
+	refused   int       // connections refused for want of room, since this node started
 }
 
 func loopback(address string) bool {
@@ -63,8 +84,19 @@ func loopback(address string) bool {
 }
 
 func newForwarder(m *mesh, cfg config) (*forwarder, error) {
-	f := &forwarder{m: m, services: map[string]serviceConfig{}, slots: make(chan struct{}, streamCapacity),
-		streams: map[string]map[net.Conn]struct{}{}, dialed: map[string][]net.Conn{}}
+	capacity := streamCapacity
+	var heard []string
+	if cfg.Forward != nil {
+		if cfg.Forward.Capacity < 0 || len(cfg.Forward.Heard) > 0 && cfg.Forward.Heard[0] == "" {
+			return nil, fmt.Errorf("invalid forward declaration")
+		}
+		if cfg.Forward.Capacity > 0 {
+			capacity = cfg.Forward.Capacity
+		}
+		heard = cfg.Forward.Heard
+	}
+	f := &forwarder{m: m, services: map[string]serviceConfig{}, slots: make(chan struct{}, capacity),
+		streams: map[string]map[net.Conn]struct{}{}, dialed: map[string][]net.Conn{}, capacity: capacity, heard: heard}
 	for name, service := range cfg.Services {
 		if !nodeName.MatchString(name) || !loopback(service.Address) {
 			return nil, fmt.Errorf("service %q must name a loopback address", name)
@@ -145,13 +177,88 @@ func (f *forwarder) open() int {
 	return open
 }
 
-func (f *forwarder) acquire() bool {
+// acquire takes room for one forwarded connection. Finding none is the full event (refuse); what for names the
+// connection refused: the service and the peer it was for or from.
+func (f *forwarder) acquire(service, peer, direction string) bool {
 	select {
 	case f.slots <- struct{}{}:
 		return true
 	default:
+		f.refuse(service, peer, direction)
 		return false
 	}
+}
+
+// release gives the room back. The first release after the node was full is the event that it has room again.
+func (f *forwarder) release() {
+	<-f.slots
+	f.mu.Lock()
+	since := f.fullSince
+	f.fullSince = time.Time{}
+	refused := f.refused
+	f.mu.Unlock()
+	if !since.IsZero() {
+		log.Printf("forward room again: full since %s, %d refused so far", since.UTC().Format(time.RFC3339), refused)
+		f.m.publish()
+	}
+}
+
+// refuse is a connection refused because every forwarded connection is held. The first refusal of a full spell is
+// told: logged, recorded as a fault, published, and handed to the hearer. Later ones in the same spell are counted.
+func (f *forwarder) refuse(service, peer, direction string) {
+	f.mu.Lock()
+	f.refused++
+	first := f.fullSince.IsZero()
+	if first {
+		f.fullSince = time.Now()
+	}
+	refused, open := f.refused, 0
+	for _, conns := range f.streams {
+		open += len(conns)
+	}
+	f.mu.Unlock()
+	if !first {
+		return
+	}
+	event := map[string]any{"event": "relay-mesh-forward-full", "node": f.m.cfg.ID, "at": time.Now().UTC().Format(time.RFC3339Nano),
+		"capacity": f.capacity, "open_connections": open, "refused": refused, "service": service, "peer": peer,
+		"direction": direction, "held": f.held()}
+	line, _ := json.Marshal(event)
+	log.Printf("forward full: %s", line)
+	if f.m.events != nil {
+		f.m.events.fault("", "forward-full:"+direction+":"+service, peer, "")
+	}
+	f.m.publish()
+	if len(f.heard) > 0 {
+		go f.tell(string(line))
+	}
+}
+
+// held is the open connections by peer, for the full event: where the room went.
+func (f *forwarder) held() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	held := map[string]int{}
+	for peer, conns := range f.streams {
+		if len(conns) > 0 {
+			held[peer] = len(conns)
+		}
+	}
+	return held
+}
+
+// tell hands the full event to the declared hearer, once.
+func (f *forwarder) tell(event string) {
+	argv := make([]string, len(f.heard))
+	for i, arg := range f.heard {
+		argv[i] = strings.ReplaceAll(arg, "{event}", event)
+	}
+	out, err := exec.Command(argv[0], argv[1:]...).CombinedOutput()
+	if err != nil {
+		log.Printf("forward full: the hearer failed: %v: %s", err, strings.TrimSpace(string(out)))
+		return
+	}
+	log.Printf("forward full: told %s: %s", argv[0], strings.TrimSpace(string(out)))
 }
 
 // start opens the local ports that lead to peers' services.
@@ -175,12 +282,12 @@ func (f *forwarder) accept(listener net.Listener, forward forwardConfig) {
 		if err != nil {
 			return
 		}
-		if !f.acquire() {
+		if !f.acquire(forward.Service, forward.Peer, "out") {
 			local.Close()
 			continue
 		}
 		go func() {
-			defer func() { <-f.slots }()
+			defer f.release()
 			f.carry(local, forward)
 		}()
 	}
@@ -241,10 +348,10 @@ func (f *forwarder) carry(local net.Conn, forward forwardConfig) {
 
 // serve answers a peer's stream: it names a service this node offers to that peer, and is spliced to it.
 func (f *forwarder) serve(conn *tls.Conn, from string) {
-	if !f.acquire() {
+	if !f.acquire("", from, "in") {
 		return
 	}
-	defer func() { <-f.slots }()
+	defer f.release()
 	reader := bufio.NewReaderSize(conn, 512)
 	line, err := reader.ReadSlice('\n')
 	if err != nil {
@@ -339,12 +446,21 @@ func (f *forwarder) close() {
 }
 
 type forwardStatus struct {
-	Services map[string]serviceConfig `json:"services,omitempty"`
-	Forwards []forwardConfig          `json:"forwards,omitempty"`
-	Open     int                      `json:"open"`
-	Capacity int                      `json:"capacity"`
+	Services  map[string]serviceConfig `json:"services,omitempty"`
+	Forwards  []forwardConfig          `json:"forwards,omitempty"`
+	Open      int                      `json:"open"`
+	Capacity  int                      `json:"capacity"`
+	FullSince string                   `json:"full_since,omitempty"` // every forwarded connection is held: forwards are refused
+	Refused   int                      `json:"refused,omitempty"`
 }
 
 func (f *forwarder) status() forwardStatus {
-	return forwardStatus{Services: f.services, Forwards: f.forwards, Open: f.open(), Capacity: streamCapacity}
+	status := forwardStatus{Services: f.services, Forwards: f.forwards, Open: f.open(), Capacity: f.capacity}
+	f.mu.Lock()
+	if !f.fullSince.IsZero() {
+		status.FullSince = f.fullSince.UTC().Format(time.RFC3339Nano)
+	}
+	status.Refused = f.refused
+	f.mu.Unlock()
+	return status
 }
